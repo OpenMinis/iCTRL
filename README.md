@@ -623,9 +623,12 @@ Notable behaviour:
   persist, so relaunching needs no re-pairing.
 - **Split view** (iPhone Duo, iPad; capability `split_screen`) — an app shown in
   one pane can report its tree in its own coordinates: an iPhone-only app drawn
-  scaled in the right pane still says its root is `{{0, 0}, {375, 667}}`. The
-  runner finds that app's window (from SpringBoard's tree, else from a
-  screenshot), rewrites every frame it reads into whole-screen points, and
+  scaled in the right pane still says its root is `{{0, 0}, {375, 667}}`, and
+  the two axes need not shrink alike (iPhone Duo: 0.49 across, 0.90 down). The
+  runner cuts the screenshot into panes at the divider and letterbox bars,
+  trusts a pane only once the app's own labels are read (OCR) on screen where
+  that pane would put them — or fits the mapping from those labels directly —
+  rewrites every frame it reads into whole-screen points, and
   checks each touch against the window: a ref or `bundle_id` tap that would land
   outside it — in the other app — is refused, as is any ref tap while the
   window can't be located. `device_info.app_frames` lists each app in front

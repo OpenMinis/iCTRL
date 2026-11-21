@@ -229,6 +229,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// points. Unchanged unless that app is in split view and mapped.
 + (CGRect)screenRect:(CGRect)rect forBundleID:(nullable NSString *)bundleId;
 
+/// Every cached placement by bundle id, without refreshing any.
++ (NSDictionary<NSString *, NSDictionary *> *)allViewports;
+
 /// Whether any app was last seen drawn smaller than the screen (split view).
 /// False for a full-screen session, whose taps then skip every check.
 + (BOOL)splitViewActive;

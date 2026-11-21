@@ -17,22 +17,27 @@ func close(_ a: CGRect, _ b: CGRect, _ eps: CGFloat = 0.01) -> Bool {
     close(a.minX, b.minX, eps) && close(a.minY, b.minY, eps) && close(a.width, b.width, eps) && close(a.height, b.height, eps)
 }
 
-// iPhone Duo inner screen in split view, as reported: 466x678, Ctrip's root
-// {{0,0},{375,667}} drawn scaled in the right pane.
+// iPhone Duo inner screen in split view, as measured on the device: 466x678,
+// Minis on the left, Ctrip's root {{0,0},{375,667}} drawn in the right pane at
+// about x 237–420, y 50–650 — squeezed to 0.49 across but 0.90 down.
 let duo = CGSize(width: 466, height: 678)
 let ctripRoot = CGRect(x: 0, y: 0, width: 375, height: 667)
-let ctripPane = CGRect(x: 237, y: 100, width: 183, height: 325.5)   // 375:667 at scale 0.488
+let ctripPane = CGRect(x: 237, y: 50, width: 183, height: 600)
+let minisPane = CGRect(x: 0, y: 0, width: 229, height: 678)
 
-// MARK: viewport arithmetic
+// MARK: viewport arithmetic (unequal axes)
 
 let v = AppViewport(appSize: ctripRoot.size, screenRect: ctripPane)
-expect(close(CGFloat(v.scaleX), 0.488), "scale x")
-expect(close(CGFloat(v.scaleY), 0.488, 0.001), "scale y")
-expect(close(v.toScreen(CGPoint(x: 0, y: 0)).x, 237) && close(v.toScreen(CGPoint(x: 0, y: 0)).y, 100), "origin maps to pane origin")
-let ticket = CGRect(x: 154, y: 69, width: 68, height: 60)            // 机票 in app points
+expect(close(CGFloat(v.scaleX), 0.488), "scale x \(v.scaleX)")
+expect(close(CGFloat(v.scaleY), 0.8996, 0.001), "scale y \(v.scaleY)")
+let ticket = CGRect(x: 154, y: 69, width: 68, height: 60)            // 机票 in app points, centre (188, 99)
 let ticketOnScreen = v.toScreen(ticket)
-expect(ctripPane.contains(CGPoint(x: ticketOnScreen.midX, y: ticketOnScreen.midY)), "button centre lands in the pane")
-expect(close(ticketOnScreen.midX, 237 + 188 * 0.488), "button centre x")
+expect(close(ticketOnScreen.midX, 237 + 188 * 0.488) && close(ticketOnScreen.midY, 50 + 99 * 0.89955, 0.01),
+       "机票 centre maps per axis: \(ticketOnScreen.midX),\(ticketOnScreen.midY)")
+expect(ctripPane.contains(CGPoint(x: ticketOnScreen.midX, y: ticketOnScreen.midY)), "机票 lands in Ctrip's pane")
+expect(!ctripPane.contains(CGPoint(x: 188, y: 99)), "the raw app point is outside Ctrip's pane (in Minis)")
+let mine = v.toScreen(CGRect(x: 316, y: 588, width: 40, height: 40))  // 我的, centre (336, 608)
+expect(ctripPane.contains(CGPoint(x: mine.midX, y: mine.midY)), "我的 lands in Ctrip's pane")
 let back = v.toApp(v.toScreen(CGPoint(x: 336, y: 608)))
 expect(close(back.x, 336, 0.001) && close(back.y, 608, 0.001), "toApp inverts toScreen")
 expect(v.toScreen(CGRect.null).isNull, "null rect stays null")
@@ -47,88 +52,162 @@ expect(AppViewportResolver.classify(root: CGRect(x: 507, y: 0, width: 517, heigh
 expect(AppViewportResolver.classify(root: ctripRoot, screen: duo) == nil, "app-local root needs a window")
 expect(AppViewportResolver.classify(root: ctripRoot, screen: .zero) == .fullScreen, "unknown screen: leave frames alone")
 
-// MARK: SpringBoard candidates
+// MARK: SpringBoard tree, as on the device: only screen-sized windows
 
-let tree = """
+let deviceTree = """
 Application, label: 'SpringBoard', {{0, 0}, {466, 678}}
   Window, {{0, 0}, {466, 678}}
-    Other, label: 'Minis', {{0, 0}, {229, 678}}
-    Other, label: '携程旅行', {{237, 100}, {183, 326}}
-    Button, label: '分隔条', {{229, 300}, {8, 60}}
+  Window, {{0, 0}, {669, 951}}
+  Window, {{0, 0}, {1398, 2034}}
     StaticText, label: '10:24', {{20, 4}, {50, 20}}
 """
-let cands = AppViewportResolver.candidates(inTree: tree, screen: duo)
-expect(cands.count == 2, "two window-sized nodes (got \(cands.count))")
-expect(cands.contains { $0.label == "携程旅行" }, "label kept")
+expect(AppViewportResolver.candidates(inTree: deviceTree, screen: duo).isEmpty, "device tree offers no window")
+let paneTree = """
+Window, {{0, 0}, {466, 678}}
+  Other, label: 'Minis', {{0, 0}, {229, 678}}
+  Other, label: '携程旅行', {{237, 50}, {183, 600}}
+  Button, label: '分隔条', {{229, 300}, {8, 60}}
+"""
+let paneCands = AppViewportResolver.candidates(inTree: paneTree, screen: duo)
+expect(paneCands.count == 2 && paneCands.contains { $0.label == "携程旅行" }, "pane-sized nodes kept with labels")
 
-switch AppViewportResolver.choose(appSize: ctripRoot.size, appName: "携程旅行", among: cands) {
-case .success(let r): expect(close(r, CGRect(x: 237, y: 100, width: 183, height: 326)), "picks the pane with Ctrip's shape")
-case .failure(let e): expect(false, "choose failed: \(e)")
+// MARK: plausibility: unequal axes allowed, nonsense rejected
+
+expect(AppViewportResolver.implausible(ctripPane, appSize: ctripRoot.size, screen: duo, exclude: []) == nil,
+       "0.49 x 0.90 is a plausible window")
+expect(AppViewportResolver.implausible(CGRect(origin: .zero, size: duo), appSize: ctripRoot.size, screen: duo, exclude: [])
+       == "not window-sized", "whole screen is not a pane")
+expect(AppViewportResolver.implausible(CGRect(x: 237, y: 50, width: 60, height: 600), appSize: ctripRoot.size, screen: duo, exclude: [])
+       != nil, "a sliver is rejected")
+expect(AppViewportResolver.implausible(ctripPane, appSize: ctripRoot.size, screen: duo, exclude: [ctripPane.insetBy(dx: 2, dy: 2)])
+       == "another app's window", "a window another app owns is excluded")
+
+// MARK: content
+
+// Ctrip's labels in its own points, and what OCR reads on screen: Ctrip's
+// text where the real mapping puts it, plus Minis's text in the left pane.
+let ctripLabels: [TextBox] = [
+    TextBox(text: "机票", rect: ticket),
+    TextBox(text: "酒店", rect: CGRect(x: 30, y: 69, width: 68, height: 60)),
+    TextBox(text: "火车票", rect: CGRect(x: 280, y: 69, width: 68, height: 60)),
+    TextBox(text: "广州到杭州机票", rect: CGRect(x: 40, y: 290, width: 300, height: 30)),
+    TextBox(text: "我的", rect: CGRect(x: 316, y: 588, width: 40, height: 40)),
+    TextBox(text: "首页", rect: CGRect(x: 20, y: 588, width: 40, height: 40)),
+    TextBox(text: "x", rect: CGRect(x: 1, y: 1, width: 5, height: 5)),            // too short: ignored
+]
+func screenText(_ label: TextBox, _ via: AppViewport, text: String? = nil) -> TextBox {
+    let r = via.toScreen(label.rect)
+    // OCR boxes hug the glyphs: smaller than the element, same centre.
+    return TextBox(text: text ?? label.text, rect: r.insetBy(dx: r.width * 0.2, dy: r.height * 0.2))
 }
+let minisText = [TextBox(text: "Pikachu", rect: CGRect(x: 20, y: 80, width: 80, height: 16)),
+                 TextBox(text: "机票", rect: CGRect(x: 40, y: 140, width: 30, height: 14))]   // Minis chat mentions 机票
+var ocr = ctripLabels.dropLast().map { screenText($0, v) } + minisText
+ocr[3].text = "广州到杭州机"                                            // OCR cut the line short
 
-// Two panes of the same shape: the name settles it, else refuse.
-let twins = [PaneCandidate(rect: CGRect(x: 0, y: 100, width: 183, height: 326), label: "Minis"),
-             PaneCandidate(rect: CGRect(x: 237, y: 100, width: 183, height: 326), label: "携程旅行")]
-switch AppViewportResolver.choose(appSize: ctripRoot.size, appName: "携程旅行", among: twins) {
-case .success(let r): expect(close(r.minX, 237), "name picks the right twin")
-case .failure: expect(false, "name should disambiguate")
-}
-expect(AppViewportResolver.choose(appSize: ctripRoot.size, appName: nil, among: twins) == .failure(.ambiguous(2)),
-       "same-shaped panes without a name: refuse")
-expect(AppViewportResolver.choose(appSize: ctripRoot.size, appName: "Other", among: twins) == .failure(.ambiguous(2)),
-       "name matching neither: still ambiguous")
-expect(AppViewportResolver.choose(appSize: ctripRoot.size, appName: nil,
-                                  among: [PaneCandidate(rect: CGRect(x: 0, y: 0, width: 229, height: 678), label: "")])
-       == .failure(.noMatch(1)), "wrong shape rejected")
-expect(AppViewportResolver.choose(appSize: ctripRoot.size, appName: nil,
-                                  among: [PaneCandidate(rect: CGRect(x: 0, y: 0, width: 60, height: 107), label: "")])
-       == .failure(.noMatch(1)), "a sliver is not a window")
-expect(AppViewportResolver.choose(appSize: ctripRoot.size, appName: nil,
-                                  among: twins + [PaneCandidate(rect: CGRect(x: 238, y: 101, width: 183, height: 326), label: "")])
-       == .failure(.ambiguous(2)), "near-duplicates count once")
+let truth = AppViewportResolver.textScore(labels: ctripLabels, ocr: ocr, viewport: v)
+expect(truth == 6, "all usable labels found in place (got \(truth))")
+let wrong = AppViewportResolver.textScore(labels: ctripLabels, ocr: ocr,
+                                          viewport: AppViewport(appSize: ctripRoot.size, screenRect: minisPane))
+expect(wrong <= 1, "Minis's pane shows almost none of them (got \(wrong))")
+expect(AppViewportResolver.sameText("广州到杭州机票", "广州到杭州机"), "a cut OCR line still matches")
+expect(!AppViewportResolver.sameText("机票", "票"), "one character does not")
 
-// MARK: resolve
+// MARK: resolve — the device case
 
-var shotCalls = 0
-let viaTree = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: "携程旅行", springboard: cands) {
-    shotCalls += 1; return nil
-}
-expect(viaTree.state == "mapped" && shotCalls == 0, "SpringBoard answer skips the screenshot")
-if case .mapped(_, let source) = viaTree { expect(source == "springboard", "source springboard") }
+func content(_ o: [TextBox]) -> () -> (labels: [TextBox], ocr: [TextBox])? { { (ctripLabels, o) } }
 
-let viaShot = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: []) {
-    [CGRect(x: 0, y: 0, width: 229, height: 678), CGRect(x: 237, y: 100, width: 183, height: 326)]
-}
-if case .mapped(let vv, let source) = viaShot {
-    expect(source == "screenshot" && close(vv.screenRect.minX, 237), "falls back to the screenshot")
-} else { expect(false, "screenshot fallback (got \(viaShot))") }
+let dev = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: "携程旅行",
+                                      springboard: AppViewportResolver.candidates(inTree: deviceTree, screen: duo),
+                                      screenshotPanes: [minisPane, ctripPane], content: content(ocr))
+if case .mapped(let mv, let source) = dev.placement {
+    expect(source == "screenshot", "mapped from the screenshot pane (got \(source))")
+    expect(close(mv.screenRect, ctripPane), "Ctrip's pane chosen")
+    let p = mv.toScreen(CGPoint(x: 188, y: 99))
+    expect(close(p.x, 328.744, 0.01) && close(p.y, 139.06, 0.05), "机票 → (\(p.x), \(p.y))")
+} else { expect(false, "device case should map (got \(dev.placement)); report: \(dev.report)") }
+expect(dev.report.contains { $0.contains("screenshot 237,50 183x600") && $0.contains("labels in place") },
+       "report lists the Ctrip candidate with its score")
+expect(dev.report.contains { $0.hasPrefix("✗ screenshot 0,0 229x678") || $0.contains("screenshot 0,0 229x678:") },
+       "report lists the Minis candidate")
 
-let none = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: []) { [] }
-expect(none.state == "unresolved", "nothing found: unresolved")
-let noShot = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: []) { nil }
-if case .unresolved(let why) = noShot { expect(why.contains("not taken"), "says the screenshot wasn't taken") }
+// Trimmed and untrimmed variants of the same pane don't count as ambiguity.
+let variants = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: [],
+                                           screenshotPanes: [minisPane, ctripPane, CGRect(x: 237, y: 0, width: 183, height: 678)],
+                                           content: content(ocr))
+if case .mapped(let mv, _) = variants.placement { expect(close(mv.screenRect, ctripPane), "best variant wins") }
+else { expect(false, "variants of one pane should not be ambiguous: \(variants.report)") }
 
-// A left pane at its own size: frames are already screen points.
-let leftNative = AppViewportResolver.resolve(root: CGRect(x: 0, y: 0, width: 229, height: 678), screen: duo, appName: nil,
-                                             springboard: [PaneCandidate(rect: CGRect(x: 0, y: 0, width: 229, height: 678), label: "")]) { nil }
-expect(leftNative == .screenSpace(CGRect(x: 0, y: 0, width: 229, height: 678)), "left pane at scale 1 is screen space")
+// Ctrip in dark mode vanishes from the dark-bar cut: only Minis's pane is
+// offered. It fails the content check, and the text fit finds Ctrip anyway.
+let darkCase = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: [],
+                                           screenshotPanes: [minisPane], content: content(ocr))
+if case .mapped(let mv, let source) = darkCase.placement {
+    expect(source == "text_fit", "fitted from text (got \(source))")
+    expect(close(mv.screenRect, ctripPane, 1.5), "text fit recovers the pane: \(AppViewportResolver.describe(mv.screenRect))")
+} else { expect(false, "text fit should rescue: \(darkCase.report)") }
 
-expect(AppViewportResolver.resolve(root: CGRect(origin: .zero, size: duo), screen: duo, appName: nil, springboard: []) {
-    shotCalls += 1; return nil
-} == .fullScreen && shotCalls == 0, "full screen never looks further")
+// Nothing on screen reads like Ctrip: refuse.
+let blind = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: [],
+                                        screenshotPanes: [minisPane, ctripPane], content: content(minisText))
+expect(blind.placement.state == "unresolved", "no matching text: unresolved")
+let unread = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: [],
+                                         screenshotPanes: [ctripPane]) { nil }
+expect(unread.placement.state == "unresolved", "screen not read: never trust an unchecked pane")
+
+// Two panes showing Ctrip's text equally well: refuse.
+let w2 = AppViewport(appSize: ctripRoot.size, screenRect: minisPane)
+let both = ocr + ctripLabels.dropLast().map { screenText($0, w2) }
+let twin = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: [],
+                                       screenshotPanes: [minisPane, ctripPane], content: content(both))
+expect(twin.placement.state == "unresolved" || twin.placement.viewport.map { close($0.screenRect, ctripPane) } == true,
+       "equal evidence never picks the wrong pane")
+expect(twin.report.contains { $0.contains("too close") } || twin.placement.state == "mapped", "says why")
+
+// A SpringBoard window named after the app is trusted without reading.
+var read = false
+let named = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: "携程旅行", springboard: paneCands,
+                                        screenshotPanes: nil) { read = true; return nil }
+expect(named.placement.viewport.map { close($0.screenRect, ctripPane) } == true && !read, "named pane, no OCR")
+
+// A left pane at its own size is screen space.
+let left = AppViewportResolver.resolve(root: CGRect(x: 0, y: 0, width: 229, height: 678), screen: duo, appName: "Minis",
+                                       springboard: [PaneCandidate(rect: minisPane, label: "Minis")], screenshotPanes: nil) { nil }
+expect(left.placement == .screenSpace(minisPane), "left pane at scale 1 is screen space")
+
+read = false
+expect(AppViewportResolver.resolve(root: CGRect(origin: .zero, size: duo), screen: duo, appName: nil, springboard: [],
+                                   screenshotPanes: nil) { read = true; return nil }.placement == .fullScreen && !read,
+       "full screen never looks further")
+
+// MARK: text fit
+
+let fitted = AppViewportResolver.fit(labels: ctripLabels, ocr: ocr, appSize: ctripRoot.size)
+expect(fitted.map { close($0.screenRect, ctripPane, 1.5) } == true, "fit from OCR")
+let moreLabels = ctripLabels + [
+    TextBox(text: "旅游", rect: CGRect(x: 30, y: 160, width: 68, height: 40)),
+    TextBox(text: "门票", rect: CGRect(x: 280, y: 160, width: 68, height: 40)),
+    TextBox(text: "攻略", rect: CGRect(x: 150, y: 450, width: 68, height: 40)),
+]
+var noisy = ocr + moreLabels.suffix(3).map { screenText($0, v) }
+noisy.append(TextBox(text: "首页", rect: CGRect(x: 400, y: 20, width: 20, height: 10)))   // duplicate text: excluded
+noisy[2].rect = noisy[2].rect.offsetBy(dx: 60, dy: 0)                                        // one bad OCR box
+let robust = AppViewportResolver.fit(labels: moreLabels, ocr: noisy, appSize: ctripRoot.size)
+expect(robust.map { close($0.screenRect, ctripPane, 2) } == true, "an outlier is dropped")
+expect(AppViewportResolver.fit(labels: Array(ctripLabels.prefix(2)), ocr: ocr, appSize: ctripRoot.size) == nil,
+       "two pairs are not enough")
 
 // MARK: tap refusal
 
-let mapped = AppPlacement.mapped(v, source: "springboard")
+let mapped = AppPlacement.mapped(v, source: "screenshot")
 expect(mapped.tapRefusal(at: CGPoint(x: ticketOnScreen.midX, y: ticketOnScreen.midY), app: "ctrip") == nil, "inside the pane: tap")
 expect(mapped.tapRefusal(at: CGPoint(x: 188, y: 99), app: "ctrip") != nil, "raw app point would hit Minis: refuse")
 expect(mapped.tapRefusal(at: CGPoint(x: 188, y: 99), app: "ctrip")!.contains("Nothing was tapped"), "refusal says nothing was tapped")
 expect(AppPlacement.fullScreen.tapRefusal(at: CGPoint(x: 1, y: 1), app: "x") == nil, "full screen never refuses")
 expect(AppPlacement.unresolved("no window").tapRefusal(at: CGPoint(x: 300, y: 300), app: "ctrip") != nil, "unresolved refuses")
-expect(AppPlacement.screenSpace(CGRect(x: 0, y: 0, width: 229, height: 678)).tapRefusal(at: CGPoint(x: 300, y: 300), app: "minis") != nil,
+expect(AppPlacement.screenSpace(minisPane).tapRefusal(at: CGPoint(x: 300, y: 300), app: "minis") != nil,
        "screen-space pane refuses points outside it")
-expect(AppPlacement.screenSpace(CGRect(x: 0, y: 0, width: 229, height: 678)).tapRefusal(at: CGPoint(x: 229.5, y: 10), app: "minis") == nil,
-       "edge slack")
+expect(AppPlacement.screenSpace(minisPane).tapRefusal(at: CGPoint(x: 229.5, y: 10), app: "minis") == nil, "edge slack")
 
 // MARK: wire form round trip
 
@@ -141,32 +220,50 @@ expect(mapped.pane == ctripPane && AppPlacement.fullScreen.pane == nil, "pane ac
 
 // MARK: screenshot panes
 
-func image(_ w: Int, _ h: Int, fill: UInt8, rects: [(CGRect, UInt8)]) -> [UInt8] {
+func image(_ w: Int, _ h: Int, fill: UInt8, rects: [(CGRect, UInt8)], busy: [CGRect] = []) -> [UInt8] {
     var px = [UInt8](repeating: fill, count: w * h)
     for (r, value) in rects {
         for y in Int(r.minY)..<Int(r.maxY) { for x in Int(r.minX)..<Int(r.maxX) { px[y * w + x] = value } }
     }
+    // App content: text-like texture, so no column inside an app is flat.
+    for r in busy {
+        for y in Int(r.minY)..<Int(r.maxY) where y % 7 < 2 {
+            for x in Int(r.minX)..<Int(r.maxX) where (x * 31 + y * 17) % 11 < 3 { px[y * w + x] = 40 }
+        }
+        for x in Int(r.minX)..<Int(r.maxX) { px[Int(r.minY) * w + x] = 90; px[(Int(r.maxY) - 1) * w + x] = 90 }
+        for y in Int(r.minY)..<Int(r.maxY) { px[y * w + Int(r.minX)] = 90; px[y * w + Int(r.maxX) - 1] = 90 }
+    }
     return px
 }
-// Black background; Minis on the left (light grey with dark text lines), Ctrip
-// scaled on the right, letterboxed in black.
-var split = image(466, 678, fill: 0, rects: [(CGRect(x: 0, y: 0, width: 229, height: 678), 230),
-                                             (CGRect(x: 237, y: 100, width: 183, height: 326), 250)])
-for y in stride(from: 120, to: 400, by: 14) { for x in 250..<400 { split[y * 466 + x] = 10 } }   // dark text inside Ctrip
-let found = AppViewportResolver.panes(luma: split, width: 466, height: 678)
-expect(found.count == 2, "two panes in the screenshot (got \(found.count))")
-expect(found.contains { close($0, CGRect(x: 237, y: 100, width: 183, height: 326)) }, "Ctrip pane bounds exact")
-expect(found.contains { close($0, CGRect(x: 0, y: 0, width: 229, height: 678)) }, "Minis pane bounds exact")
-switch AppViewportResolver.choose(appSize: ctripRoot.size, appName: nil, among: found.map { PaneCandidate(rect: $0, label: "") }) {
-case .success(let r): expect(close(r.minX, 237), "screenshot pane chosen by shape")
-case .failure(let e): expect(false, "choose from screenshot: \(e)")
-}
+
+// Black divider and letterbox: the dark-bar cut finds both panes exactly.
+let blackSplit = image(466, 678, fill: 0, rects: [(minisPane, 230), (ctripPane, 250)], busy: [minisPane, ctripPane])
+let found = AppViewportResolver.panes(luma: blackSplit, width: 466, height: 678)
+expect(found.contains { close($0, ctripPane) }, "Ctrip pane bounds exact (black bars)")
+expect(found.contains { close($0, minisPane) }, "Minis pane bounds exact (black bars)")
+
+// Grey divider and margins (no black anywhere): the divider cut finds Ctrip.
+let greySplit = image(466, 678, fill: 200, rects: [(minisPane, 245), (ctripPane, 250)], busy: [minisPane, ctripPane])
+let dark = AppViewportResolver.darkPanes(luma: greySplit, width: 466, height: 678)
+expect(!dark.contains { close($0, ctripPane) }, "dark-bar cut alone misses a grey layout")
+let grey = AppViewportResolver.panes(luma: greySplit, width: 466, height: 678)
+expect(grey.contains { close($0, ctripPane) }, "divider cut finds Ctrip's pane: \(grey.map(AppViewportResolver.describe))")
+expect(grey.contains { close($0, minisPane) }, "divider cut finds Minis's pane")
+let greyResolved = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: nil, springboard: [],
+                                               screenshotPanes: grey, content: content(ocr))
+expect(greyResolved.placement.viewport.map { close($0.screenRect, ctripPane) } == true,
+       "grey layout resolves to Ctrip's pane: \(greyResolved.report)")
+
+// Dark-mode Minis: its pane disappears into the bars, Ctrip's stays.
+let darkMinis = image(466, 678, fill: 0, rects: [(ctripPane, 250)], busy: [ctripPane])
+expect(AppViewportResolver.panes(luma: darkMinis, width: 466, height: 678).contains { close($0, ctripPane) },
+       "dark-mode neighbour still leaves Ctrip's pane")
+
 let white = image(466, 678, fill: 255, rects: [])
-expect(AppViewportResolver.panes(luma: white, width: 466, height: 678) == [CGRect(x: 0, y: 0, width: 466, height: 678)],
+expect(AppViewportResolver.darkPanes(luma: white, width: 466, height: 678) == [CGRect(x: 0, y: 0, width: 466, height: 678)],
        "single full-screen app is one pane")
 expect(AppViewportResolver.panes(luma: [], width: 466, height: 678).isEmpty, "short buffer: nothing")
-let allBlack = image(100, 100, fill: 0, rects: [])
-expect(AppViewportResolver.panes(luma: allBlack, width: 100, height: 100).isEmpty, "all black: no pane")
+expect(AppViewportResolver.panes(luma: image(100, 100, fill: 0, rects: []), width: 100, height: 100).isEmpty, "all black: no pane")
 
 print("AppViewport: \(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

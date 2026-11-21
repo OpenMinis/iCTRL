@@ -1828,9 +1828,10 @@ static NSDictionary *ICTRLPlacementFor(NSString *bid, CGRect root, NSString *lab
     }
     NSDictionary * _Nullable (^resolver)(NSString *, CGRect, NSString *) = nil;
     @synchronized ([ForegroundApp class]) {
-        // The resolver snapshots SpringBoard, which comes back through here;
-        // it fills the screen and returns above, but never recurse regardless.
-        if (ICTRLResolving) { return cached; }
+        // The resolver snapshots SpringBoard (fills the screen, returns above)
+        // and the app itself, whose labels it needs in the app's OWN points:
+        // during resolution nothing is mapped, and nothing recurses.
+        if (ICTRLResolving) { return nil; }
         resolver = ICTRLViewportResolver;
         if (resolver) { ICTRLResolving = YES; }
     }
@@ -1944,6 +1945,10 @@ static void ICTRLApplyCachedViewport(id root, NSString *bid) {
     CGFloat sx = [p[@"w"] doubleValue] / aw, sy = [p[@"h"] doubleValue] / ah;
     return CGRectMake([p[@"x"] doubleValue] + rect.origin.x * sx, [p[@"y"] doubleValue] + rect.origin.y * sy,
                       rect.size.width * sx, rect.size.height * sy);
+}
+
++ (NSDictionary<NSString *, NSDictionary *> *)allViewports {
+    @synchronized ([ForegroundApp class]) { return [ICTRLViewports copy] ?: @{}; }
 }
 
 + (BOOL)splitViewActive {

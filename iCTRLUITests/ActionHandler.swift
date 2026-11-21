@@ -428,45 +428,127 @@ class ActionHandler {
                  "width": .double(Double(r.width)), "height": .double(Double(r.height))])
     }
 
-    /// Where a split-view app is drawn: SpringBoard's tree first, then the
-    /// screen. Called by ForegroundApp when an app's root is smaller than the
-    /// screen and its last placement is stale.
+    /// The last confirmed placement per app, with the root it was found for:
+    /// a later check that the same window is still on screen reuses it
+    /// without reading the screen's text again.
+    private var confirmedPlacement: [String: (root: CGRect, placement: AppPlacement, panes: [CGRect], at: TimeInterval)] = [:]
+
+    /// Where a split-view app is drawn. Called by ForegroundApp when an app's
+    /// root is smaller than the screen and its last placement is stale.
+    /// Window candidates come from SpringBoard's tree and the screenshot; one
+    /// is trusted only once the app's own labels are read (OCR) on screen
+    /// where it would put them. Every candidate and verdict is logged.
     private func resolvePlacement(bundleId: String, root: CGRect, label: String) -> AppPlacement {
         guard let screen = cachedPointSize?.size else { return .fullScreen }
+        if let p = AppViewportResolver.classify(root: root, screen: screen) { return p }
         let t0 = nowMonotonic
-        var candidates: [PaneCandidate] = []
+        let head = "🪟 \(bundleId) root \(AppViewportResolver.describe(root))"
+        func log(_ s: String) { iCTRLUITests.logBuffer.append(s) }
+
+        var springboard: [PaneCandidate] = []
+        var sbWindows = 0
         if let sb = ForegroundApp.boundedSnapshot(forBundleID: "com.apple.springboard", maxDepth: 12, maxChildren: 40) {
             var n = 0
             var t: ObjCBool = false
             if let body = ForegroundApp.renderBoundedSnapshot(sb, maxDepth: 12, maxElements: 800,
                                                               nodesWritten: &n, truncated: &t) {
-                candidates = AppViewportResolver.candidates(inTree: body, screen: screen)
+                springboard = AppViewportResolver.candidates(inTree: body, screen: screen)
+                sbWindows = body.split(separator: "\n").filter { $0.drop { $0 == " " }.hasPrefix("Window,") }.count
             }
         }
-        var shot = false
-        let p = AppViewportResolver.resolve(root: root, screen: screen, appName: label.isEmpty ? nil : label,
-                                            springboard: candidates) {
-            // XCUIScreen must be read on the main thread; off it, wait for a
-            // later call rather than risk a deadlock with a waiting main thread.
-            guard Thread.isMainThread else { return nil }
-            shot = true
-            return Self.screenshotPanes(screen: screen)
+
+        // XCUIScreen must be read on the main thread; off it, keep the last
+        // confirmed answer rather than risk a deadlock with a waiting main thread.
+        var cg: CGImage?
+        if Thread.isMainThread {
+            var image: UIImage?
+            _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+            cg = image?.cgImage
         }
-        var line = "🪟 \(bundleId) root \(Int(root.minX)),\(Int(root.minY)) \(Int(root.width))x\(Int(root.height)) → \(p.state)"
-        if let r = p.pane { line += " at \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))" }
-        if case .mapped(_, let source) = p { line += " via \(source)" }
-        if case .unresolved(let why) = p { line += " (\(why))" }
-        line += String(format: " [%d SpringBoard candidates%@, %.0fms]", candidates.count, shot ? ", screenshot" : "",
-                       (nowMonotonic - t0) * 1000)
-        iCTRLUITests.logBuffer.append(line)
-        return p
+        guard let shot = cg else {
+            if let last = confirmedPlacement[bundleId], last.root == root {
+                log("\(head) → reusing last placement (screen not readable off the main thread)")
+                return last.placement
+            }
+            log("\(head) → unresolved: screen not readable off the main thread")
+            return .unresolved("the screen could not be read to locate the window")
+        }
+        let panes = Self.luma(of: shot, screen: screen).map {
+            AppViewportResolver.panes(luma: $0, width: Int(screen.width.rounded()), height: Int(screen.height.rounded()))
+        } ?? []
+
+        // Same root, and the screen is cut the same way as when its window was
+        // confirmed (or that window is still one of the panes): keep it. Apps
+        // that swapped sides look the same to this check, so the text is read
+        // again at least every 30s.
+        if let last = confirmedPlacement[bundleId], last.root == root, nowMonotonic - last.at < 30,
+           let pane = last.placement.pane,
+           panes.contains(where: { AppViewportResolver.overlap($0, pane) > 0.9 })
+            || (!panes.isEmpty && panes.count == last.panes.count
+                && zip(panes, last.panes).allSatisfy { AppViewportResolver.near($0, $1) }) {
+            log(String(format: "%@ → %@ at %@ (window unchanged, %.0fms)", head, last.placement.state,
+                       AppViewportResolver.describe(pane), (nowMonotonic - t0) * 1000))
+            return last.placement
+        }
+
+        // Windows other apps are known to occupy are not this one's.
+        var exclude: [CGRect] = []
+        for (bid, d) in ForegroundApp.allViewports() where bid != bundleId {
+            if let dict = d as? [String: Any], let pl = AppPlacement(dictionary: dict), let r = pl.pane { exclude.append(r) }
+        }
+
+        var ocrMs = 0.0
+        let res = AppViewportResolver.resolve(root: root, screen: screen, appName: label.isEmpty ? nil : label,
+                                              springboard: springboard, screenshotPanes: panes, exclude: exclude) {
+            let o0 = nowMonotonic
+            let labels = self.ownLabels(bundleId: bundleId, root: root)
+            let ocr = Self.ocrBoxes(shot, screen: screen)
+            ocrMs = (nowMonotonic - o0) * 1000
+            return (labels, ocr)
+        }
+        log(String(format: "%@ → %@ [SpringBoard: %d windows, %d pane-sized; screenshot: %d panes; text %.0fms; %.0fms]",
+                   head, res.placement.state + (res.placement.pane.map { " at " + AppViewportResolver.describe($0) } ?? ""),
+                   sbWindows, springboard.count, panes.count, ocrMs, (nowMonotonic - t0) * 1000))
+        for line in res.report { log("🪟   " + line) }
+        switch res.placement {
+        case .mapped, .screenSpace: confirmedPlacement[bundleId] = (root, res.placement, panes, nowMonotonic)
+        default: confirmedPlacement[bundleId] = nil
+        }
+        return res.placement
     }
 
-    /// The screen as one luma byte per point, cut into panes.
-    private static func screenshotPanes(screen: CGSize) -> [CGRect]? {
-        var image: UIImage?
-        _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
-        guard let cg = image?.cgImage else { return nil }
+    /// The app's labelled, on-screen elements in its OWN points. ForegroundApp
+    /// maps nothing while a placement is being resolved, so this snapshot
+    /// comes back raw.
+    private func ownLabels(bundleId: String, root: CGRect) -> [TextBox] {
+        guard let snap = ForegroundApp.boundedSnapshot(forBundleID: bundleId, maxDepth: Self.defaultMaxDepth,
+                                                       maxChildren: Self.childrenLadder[0]) else { return [] }
+        var n = 0
+        var t: ObjCBool = false
+        guard let body = ForegroundApp.renderBoundedSnapshot(snap, maxDepth: Self.defaultMaxDepth, maxElements: 1500,
+                                                             visibleRect: CGRect(origin: .zero, size: root.size),
+                                                             nodesWritten: &n, truncated: &t) else { return [] }
+        return Self.screenTexts(body).map { TextBox(text: $0.text, rect: $0.frame) }
+    }
+
+    /// Text on screen, in screen points.
+    private static func ocrBoxes(_ cg: CGImage, screen: CGSize) -> [TextBox] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        do { try VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:]).perform([request]) } catch { return [] }
+        return (request.results ?? []).compactMap { obs in
+            guard let top = obs.topCandidates(1).first, top.confidence >= 0.3 else { return nil }
+            // Vision's origin is bottom-left; points are top-left.
+            let b = obs.boundingBox
+            return TextBox(text: top.string, rect: CGRect(x: b.minX * screen.width, y: (1 - b.maxY) * screen.height,
+                                                          width: b.width * screen.width, height: b.height * screen.height))
+        }
+    }
+
+    /// The screen as one luma byte per point.
+    private static func luma(of cg: CGImage, screen: CGSize) -> [UInt8]? {
         let w = Int(screen.width.rounded()), h = Int(screen.height.rounded())
         guard w > 0, h > 0 else { return nil }
         var px = [UInt8](repeating: 0, count: w * h)
@@ -478,7 +560,7 @@ class ActionHandler {
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
-        return drawn ? AppViewportResolver.panes(luma: px, width: w, height: h) : nil
+        return drawn ? px : nil
     }
 
     /// Every app in front and where it is drawn, for device_info.
