@@ -460,10 +460,15 @@ class ActionHandler {
         // XCUIScreen must be read on the main thread; off it, keep the last
         // confirmed answer rather than risk a deadlock with a waiting main thread.
         var cg: CGImage?
+        var shotInfo = "not taken"
         if Thread.isMainThread {
             var image: UIImage?
             _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
-            cg = image?.cgImage
+            if let img = image {
+                cg = Self.uprightCGImage(img)
+                shotInfo = "\(Int(img.size.width))x\(Int(img.size.height))pt@\(Int(img.scale)) raw "
+                    + "\(img.cgImage?.width ?? 0)x\(img.cgImage?.height ?? 0) orientation \(img.imageOrientation.rawValue)"
+            }
         }
         guard let shot = cg else {
             if let last = confirmedPlacement[bundleId], last.root == root {
@@ -506,9 +511,9 @@ class ActionHandler {
             ocrMs = (nowMonotonic - o0) * 1000
             return (labels, ocr)
         }
-        log(String(format: "%@ → %@ [SpringBoard: %d windows, %d pane-sized; screenshot: %d panes; text %.0fms; %.0fms]",
+        log(String(format: "%@ → %@ [SpringBoard: %d windows, %d pane-sized; screenshot %@: %d panes; text %.0fms; %.0fms]",
                    head, res.placement.state + (res.placement.pane.map { " at " + AppViewportResolver.describe($0) } ?? ""),
-                   sbWindows, springboard.count, panes.count, ocrMs, (nowMonotonic - t0) * 1000))
+                   sbWindows, springboard.count, shotInfo, panes.count, ocrMs, (nowMonotonic - t0) * 1000))
         for line in res.report { log("🪟   " + line) }
         switch res.placement {
         case .mapped, .screenSpace: confirmedPlacement[bundleId] = (root, res.placement, panes, nowMonotonic)
@@ -528,7 +533,7 @@ class ActionHandler {
         guard let body = ForegroundApp.renderBoundedSnapshot(snap, maxDepth: Self.defaultMaxDepth, maxElements: 1500,
                                                              visibleRect: CGRect(origin: .zero, size: root.size),
                                                              nodesWritten: &n, truncated: &t) else { return [] }
-        return Self.screenTexts(body).map { TextBox(text: $0.text, rect: $0.frame) }
+        return Self.screenTexts(body).map { TextBox(text: $0.text, rect: $0.frame, type: $0.type) }
     }
 
     /// Text on screen, in screen points.
@@ -545,6 +550,19 @@ class ActionHandler {
             return TextBox(text: top.string, rect: CGRect(x: b.minX * screen.width, y: (1 - b.maxY) * screen.height,
                                                           width: b.width * screen.width, height: b.height * screen.height))
         }
+    }
+
+    /// A screenshot as an upright CGImage. XCUIScreen hands back the panel's
+    /// buffer plus an orientation flag — on an iPhone Duo's inner display the
+    /// buffer is landscape — and `cgImage` ignores the flag: drawn or read as
+    /// is, the screen comes out turned 90°. Upright images pass through.
+    static func uprightCGImage(_ image: UIImage) -> CGImage? {
+        guard let cg = image.cgImage else { return nil }
+        if image.imageOrientation == .up { return cg }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }.cgImage
     }
 
     /// The screen as one luma byte per point.
@@ -7630,7 +7648,7 @@ class ActionHandler {
         _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
         let shotMs = (nowMonotonic - shotStart) * 1000
         readFrame = image.flatMap(ScreenSettle.frame(from:))
-        guard let cg = image?.cgImage else { return nil }
+        guard let cg = image.flatMap(Self.uprightCGImage) else { return nil }
 
         let ocrStart = nowMonotonic
         let request = VNRecognizeTextRequest()
@@ -7688,7 +7706,7 @@ class ActionHandler {
         _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
         let shotMs = (nowMonotonic - shotStart) * 1000
         readFrame = image.flatMap(ScreenSettle.frame(from:))
-        guard let cg = image?.cgImage else {
+        guard let cg = image.flatMap(Self.uprightCGImage) else {
             return (nil, .serverError("Could not capture the screen for OCR."))
         }
 

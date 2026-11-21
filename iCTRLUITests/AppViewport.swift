@@ -145,6 +145,8 @@ struct PaneCandidate: Equatable {
 struct TextBox: Equatable {
     var text: String
     var rect: CGRect
+    /// Element type from the tree ("StaticText", "Button"…); empty for OCR.
+    var type: String = ""
 }
 
 /// What the resolver decided, and a line per candidate saying why — the
@@ -240,79 +242,227 @@ enum AppViewportResolver {
 
     // MARK: - Content check
 
+    /// Letters and digits only, lowercased: OCR drops or invents spaces,
+    /// slashes and emoji, so they are no evidence either way.
     static func normalized(_ s: String) -> String {
-        s.lowercased().filter { !$0.isWhitespace }
+        String(s.lowercased().filter { $0.isLetter || $0.isNumber })
     }
 
-    /// Whether an OCR string reads as this label: equal, or one holding the
-    /// other when the shorter part is long enough not to match by chance.
+    static func levenshtein(_ a: [Character], _ b: [Character]) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var cur = [Int](repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            cur[0] = i
+            for j in 1...b.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+            }
+            swap(&prev, &cur)
+        }
+        return prev[b.count]
+    }
+
+    /// Similarity a match must reach: two characters must be exact (a single
+    /// error in two is chance), longer text tolerates OCR misreads.
+    static func required(_ n: Int) -> Double { n <= 2 ? 1 : (n == 3 ? 0.66 : 0.6) }
+
+    /// Whether an OCR string reads as this label (both normalized).
     static func sameText(_ label: String, _ ocr: String) -> Bool {
-        if label == ocr { return true }
-        if ocr.count >= 3, label.contains(ocr) { return true }
-        if label.count >= 2, ocr.contains(label) { return true }
-        return false
+        locate(label, in: TextBox(text: ocr, rect: CGRect(x: 0, y: 0, width: 10, height: 10)), normalizedBox: true) != nil
     }
 
-    /// The labels worth matching: distinct, 2–40 characters.
+    /// Where `label` (normalized) reads in an OCR box, and how well: the whole
+    /// box, the slice of a longer line holding it (a row of icons often comes
+    /// back as one line), or the box when OCR cut the label short.
+    static func locate(_ label: String, in box: TextBox, normalizedBox: Bool = false)
+        -> (rect: CGRect, similarity: Double)? {
+        let l = Array(label)
+        let o = Array(normalizedBox ? box.text : normalized(box.text))
+        guard l.count >= 2, !o.isEmpty else { return nil }
+        if l == o { return (box.rect, 1) }
+        func sim(_ a: ArraySlice<Character>, _ b: [Character]) -> Double {
+            1 - Double(levenshtein(Array(a), b)) / Double(max(a.count, b.count))
+        }
+        if o.count > l.count {
+            var best = 0.0, at = 0
+            for i in 0...(o.count - l.count) {
+                let v = sim(o[i..<(i + l.count)], l)
+                if v > best { best = v; at = i }
+            }
+            guard best >= required(l.count) else { return nil }
+            let r = box.rect
+            let slice = CGRect(x: r.minX + r.width * CGFloat(at) / CGFloat(o.count), y: r.minY,
+                               width: r.width * CGFloat(l.count) / CGFloat(o.count), height: r.height)
+            return (slice, best * 0.95)
+        }
+        // OCR shorter than the label: it read part of it.
+        guard o.count >= 3 else { return nil }
+        var best = 0.0
+        for i in 0...(l.count - o.count) { best = max(best, sim(l[i..<(i + o.count)], o)) }
+        return best >= required(o.count) ? (box.rect, best * 0.8) : nil
+    }
+
+    /// Element types whose label is text drawn on screen.
+    static let textTypes: Set<String> = ["StaticText", "Button", "Link", "Cell", "TextField", "SearchField", ""]
+
+    /// The labels worth matching: text-bearing types, distinct, 2–40 characters.
     static func usableLabels(_ labels: [TextBox]) -> [TextBox] {
         var seen = Set<String>()
         var out: [TextBox] = []
-        for l in labels {
+        for l in labels where textTypes.contains(l.type) {
             let t = normalized(l.text)
             guard t.count >= 2, t.count <= 40, l.rect.width > 0, l.rect.height > 0, seen.insert(t).inserted else { continue }
-            out.append(TextBox(text: t, rect: l.rect))
+            out.append(TextBox(text: t, rect: l.rect, type: l.type))
         }
         return out
     }
 
-    /// How many of the app's labels the screen shows where `v` puts them.
-    static func textScore(labels: [TextBox], ocr: [TextBox], viewport v: AppViewport) -> Int {
-        let boxes = ocr.map { TextBox(text: normalized($0.text), rect: $0.rect) }
-        var score = 0
-        for l in usableLabels(labels) {
-            let m = v.toScreen(l.rect)
-            let spot = m.insetBy(dx: -max(6, m.width * 0.1), dy: -max(6, m.height * 0.1))
-            if boxes.contains(where: { sameText(l.text, $0.text) && spot.contains(CGPoint(x: $0.rect.midX, y: $0.rect.midY)) }) {
-                score += 1
-            }
-        }
-        return score
+    /// The spot a mapped label may be read in: its rect plus a margin, since
+    /// OCR boxes hug glyphs and a label's frame can be wider than its text.
+    static func spot(_ m: CGRect) -> CGRect {
+        m.insetBy(dx: -max(6, m.width * 0.1), dy: -max(6, m.height * 0.25))
     }
 
-    /// The mapping read straight off the text: labels whose text appears once
-    /// in the tree and once on screen pair up, and each axis is fitted on its
-    /// own (no shape assumed). nil without enough consistent pairs.
-    static func fit(labels: [TextBox], ocr: [TextBox], appSize: CGSize) -> AppViewport? {
-        var counts: [String: Int] = [:]
-        for b in ocr { counts[normalized(b.text), default: 0] += 1 }
-        var pairs: [(app: CGPoint, screen: CGPoint)] = []
-        for l in usableLabels(labels) where counts[l.text] == 1 {
-            guard let b = ocr.first(where: { normalized($0.text) == l.text }) else { continue }
-            pairs.append((CGPoint(x: l.rect.midX, y: l.rect.midY), CGPoint(x: b.rect.midX, y: b.rect.midY)))
+    /// How many of the app's labels the screen shows where `v` puts them.
+    static func textScore(labels: [TextBox], ocr: [TextBox], viewport v: AppViewport) -> Int {
+        textEvidence(labels: labels, ocr: ocr, viewport: v).score
+    }
+
+    /// The labels found in place, and their mean distance from where `v`
+    /// expects them — the tie-break between variants of one window.
+    static func textEvidence(labels: [TextBox], ocr: [TextBox], viewport v: AppViewport) -> (score: Int, meanError: Double) {
+        var score = 0
+        var err = 0.0
+        for l in usableLabels(labels) {
+            let m = v.toScreen(l.rect)
+            let area = spot(m)
+            var best = Double.infinity
+            for b in ocr {
+                guard let r = locate(l.text, in: b)?.rect, area.contains(CGPoint(x: r.midX, y: r.midY)) else { continue }
+                best = min(best, hypot(Double(r.midX - m.midX), Double(r.midY - m.midY)))
+            }
+            if best.isFinite { score += 1; err += best }
         }
+        return (score, score > 0 ? err / Double(score) : .infinity)
+    }
+
+    /// One label read somewhere on screen.
+    struct TextPair {
+        var label: Int
+        var app: CGRect
+        var screen: CGPoint
+        var similarity: Double
+    }
+
+    static func pairs(_ labels: [TextBox], _ ocr: [TextBox]) -> [TextPair] {
+        var out: [TextPair] = []
+        for (i, l) in labels.enumerated() {
+            for b in ocr {
+                guard let m = locate(l.text, in: b) else { continue }
+                out.append(TextPair(label: i, app: l.rect, screen: CGPoint(x: m.rect.midX, y: m.rect.midY), similarity: m.similarity))
+            }
+        }
+        return out
+    }
+
+    /// The mapping read straight off the text, robustly: every two labels in
+    /// different rows and columns, read on screen, propose an x and a y
+    /// mapping; the one that puts the most distinct labels where OCR read
+    /// them wins (RANSAC), then is refitted by least squares on those.
+    /// No shape is assumed. `accept` can demand more of the inliers.
+    static func fit(labels raw: [TextBox], ocr: [TextBox], appSize: CGSize, minInliers: Int = 4,
+                    accept: ([TextPair]) -> Bool = { _ in true }) -> (viewport: AppViewport, inliers: Int)? {
+        let labels = usableLabels(raw)
+        var cand = pairs(labels, ocr)
+        // Keep the work bounded: the best few readings per label, 160 in all.
+        cand.sort { $0.similarity > $1.similarity }
+        var perLabel: [Int: Int] = [:]
+        cand = cand.filter { p in perLabel[p.label, default: 0] += 1; return perLabel[p.label]! <= 3 }
+        if cand.count > 160 { cand = Array(cand.prefix(160)) }
+        guard Set(cand.map(\.label)).count >= minInliers else { return nil }
+
+        func inliers(sx: Double, ox: Double, sy: Double, oy: Double) -> [TextPair] {
+            var best: [Int: TextPair] = [:]
+            var bestErr: [Int: Double] = [:]
+            for p in cand {
+                let m = CGRect(x: ox + Double(p.app.minX) * sx, y: oy + Double(p.app.minY) * sy,
+                               width: Double(p.app.width) * sx, height: Double(p.app.height) * sy)
+                guard spot(m).contains(p.screen) else { continue }
+                let e = hypot(Double(m.midX - p.screen.x), Double(m.midY - p.screen.y))
+                if e < bestErr[p.label] ?? .infinity { bestErr[p.label] = e; best[p.label] = p }
+            }
+            return Array(best.values)
+        }
+        var bestSet: [TextPair] = []
+        for i in 0..<cand.count {
+            for j in (i + 1)..<cand.count {
+                let a = cand[i], b = cand[j]
+                guard a.label != b.label else { continue }
+                let dxa = Double(a.app.midX - b.app.midX), dya = Double(a.app.midY - b.app.midY)
+                guard abs(dxa) >= 20, abs(dya) >= 15 else { continue }
+                let sx = Double(a.screen.x - b.screen.x) / dxa, sy = Double(a.screen.y - b.screen.y) / dya
+                guard scaleRange.contains(sx), scaleRange.contains(sy) else { continue }
+                let ox = Double(a.screen.x) - sx * Double(a.app.midX), oy = Double(a.screen.y) - sy * Double(a.app.midY)
+                let set = inliers(sx: sx, ox: ox, sy: sy, oy: oy)
+                if set.count > bestSet.count { bestSet = set }
+            }
+        }
+        guard bestSet.count >= minInliers, accept(bestSet) else { return nil }
         func line(_ xs: [Double], _ ys: [Double]) -> (a: Double, b: Double)? {
             let n = Double(xs.count)
             let mx = xs.reduce(0, +) / n, my = ys.reduce(0, +) / n
             var sxx = 0.0, sxy = 0.0
             for (x, y) in zip(xs, ys) { sxx += (x - mx) * (x - mx); sxy += (x - mx) * (y - my) }
             guard sxx > 1 else { return nil }
-            let b = sxy / sxx
-            return (my - b * mx, b)
+            return (my - sxy / sxx * mx, sxy / sxx)
         }
-        // Drop the worst pair while any is off by more than 8pt.
-        while pairs.count >= 3 {
-            guard let fx = line(pairs.map { Double($0.app.x) }, pairs.map { Double($0.screen.x) }),
-                  let fy = line(pairs.map { Double($0.app.y) }, pairs.map { Double($0.screen.y) }) else { return nil }
-            let errs = pairs.map { p -> Double in
-                max(abs(fx.a + fx.b * Double(p.app.x) - Double(p.screen.x)), abs(fy.a + fy.b * Double(p.app.y) - Double(p.screen.y)))
+        guard let fx = line(bestSet.map { Double($0.app.midX) }, bestSet.map { Double($0.screen.x) }),
+              let fy = line(bestSet.map { Double($0.app.midY) }, bestSet.map { Double($0.screen.y) }),
+              scaleRange.contains(fx.b), scaleRange.contains(fy.b) else { return nil }
+        let rect = CGRect(x: fx.a, y: fy.a, width: Double(appSize.width) * fx.b, height: Double(appSize.height) * fy.b)
+        return (AppViewport(appSize: appSize, screenRect: rect), bestSet.count)
+    }
+
+    /// The fit from structural anchors only: the header (top 20% of the app)
+    /// and the bottom bar (lowest 15%, where tab bars sit in a tidy row).
+    /// Fewer labels, but ones apps rarely move, and both ends pin the y scale.
+    static func anchorFit(labels: [TextBox], ocr: [TextBox], appSize: CGSize) -> (viewport: AppViewport, inliers: Int)? {
+        let h = Double(appSize.height)
+        func top(_ r: CGRect) -> Bool { Double(r.midY) < h * 0.2 }
+        func bottom(_ r: CGRect) -> Bool { Double(r.midY) > h * 0.85 }
+        let anchors = usableLabels(labels).filter { top($0.rect) || bottom($0.rect) }
+        return fit(labels: anchors, ocr: ocr, appSize: appSize, minInliers: 3) { set in
+            set.contains { top($0.app) } && set.filter { bottom($0.app) }.count >= 2
+        }
+    }
+
+    /// One line per label: where the mapping expects it, the closest OCR
+    /// reading of it, and how far apart — why a window was or wasn't confirmed.
+    static func pairingReport(labels raw: [TextBox], ocr: [TextBox], viewport v: AppViewport?, limit: Int = 14) -> [String] {
+        let labels = usableLabels(raw).sorted { $0.rect.midY < $1.rect.midY }
+        var out: [String] = []
+        for l in labels.prefix(limit) {
+            let readings = ocr.compactMap { b in locate(l.text, in: b).map { (b, $0) } }
+            var line = "'\(l.text)' app \(describe(l.rect))"
+            guard let v = v else {
+                line += readings.isEmpty ? " — no OCR text like it"
+                    : " — read as " + readings.prefix(2).map { "'\($0.0.text)' at \(describe($0.1.rect))" }.joined(separator: ", ")
+                out.append(line); continue
             }
-            let worst = errs.indices.max { errs[$0] < errs[$1] }!
-            if errs[worst] > 8 { pairs.remove(at: worst); continue }
-            guard pairs.count >= 3, scaleRange.contains(fx.b), scaleRange.contains(fy.b) else { return nil }
-            let rect = CGRect(x: fx.a, y: fy.a, width: Double(appSize.width) * fx.b, height: Double(appSize.height) * fy.b)
-            return AppViewport(appSize: appSize, screenRect: rect)
+            let m = v.toScreen(l.rect)
+            line += " → expected \(describe(m))"
+            guard let best = readings.min(by: {
+                hypot(Double($0.1.rect.midX - m.midX), Double($0.1.rect.midY - m.midY))
+                    < hypot(Double($1.1.rect.midX - m.midX), Double($1.1.rect.midY - m.midY))
+            }) else { out.append(line + ": ✗ no OCR text like it"); continue }
+            let d = hypot(Double(best.1.rect.midX - m.midX), Double(best.1.rect.midY - m.midY))
+            let ok = spot(m).contains(CGPoint(x: best.1.rect.midX, y: best.1.rect.midY))
+            out.append(line + String(format: ": %@ nearest '%@' at %@, %.0fpt off (similarity %.2f)", ok ? "✓" : "✗",
+                                     best.0.text, describe(best.1.rect), d, best.1.similarity))
         }
-        return nil
+        if labels.count > limit { out.append("… \(labels.count - limit) more labels") }
+        return out
     }
 
     // MARK: - Decision
@@ -321,14 +471,17 @@ enum AppViewportResolver {
     /// screenshot; each is checked for size, then by content: the app's labels
     /// must show up on screen (OCR) where that window would put them. Shape is
     /// not used — split view scales the axes unequally. With no candidate
-    /// confirmed, the mapping is fitted from the text alone. Anything less
-    /// certain is unresolved: a wrong window sends taps into the other app.
+    /// confirmed, the mapping is fitted from the text alone (all labels, then
+    /// header and bottom-bar anchors only). Anything less certain is
+    /// unresolved, with each step's outcome in the reason: a wrong window
+    /// sends taps into the other app.
     static func resolve(root: CGRect, screen: CGSize, appName: String?,
                         springboard: [PaneCandidate], screenshotPanes: [CGRect]?, exclude: [CGRect] = [],
                         content: () -> (labels: [TextBox], ocr: [TextBox])?) -> PlacementResolution {
         if let p = classify(root: root, screen: screen) { return PlacementResolution(placement: p, report: []) }
         let size = root.size
         var report: [String] = []
+        var steps: [String] = []
         func placement(_ v: AppViewport, _ source: String) -> AppPlacement {
             let r = v.screenRect
             // A left pane drawn at its own size: its frames already are screen points.
@@ -351,7 +504,10 @@ enum AppViewportResolver {
                 fits.append(c)
             }
         }
-        if screenshotPanes == nil { report.append("screenshot: not taken") }
+        let sbFits = fits.filter { $0.source == "springboard" }.count
+        steps.append("springboard: \(springboard.count) pane-sized, \(sbFits) plausible")
+        steps.append(screenshotPanes == nil ? "screenshot: not taken"
+                     : "screenshot: \(screenshotPanes!.count) panes, \(fits.count - sbFits) plausible")
 
         // A SpringBoard window carrying the app's own name needs no reading.
         if let name = appName?.trimmingCharacters(in: .whitespaces), !name.isEmpty {
@@ -366,48 +522,101 @@ enum AppViewportResolver {
 
         guard let text = content() else {
             for c in fits { report.append("? \(c.source) \(describe(c.rect)): content not checked") }
-            report.append("no content check (screen not read)")
-            return PlacementResolution(placement: .unresolved("the window could not be confirmed: screen not read"), report: report)
+            steps.append("content: screen not read")
+            return PlacementResolution(placement: .unresolved(steps.joined(separator: "; ")), report: report)
         }
         let labels = usableLabels(text.labels)
-        report.append("content: \(labels.count) app labels, \(text.ocr.count) OCR boxes")
+        let readable = Set(pairs(labels, text.ocr).map(\.label)).count
+        report.append("content: \(labels.count) app labels, \(text.ocr.count) OCR boxes, \(readable) labels read somewhere")
+        steps.append("content: \(labels.count) labels, \(text.ocr.count) OCR boxes, \(readable) read")
 
-        var scored: [(c: PaneCandidate, v: AppViewport, score: Int)] = []
+        var scored: [(c: PaneCandidate, v: AppViewport, score: Int, error: Double)] = []
         for c in fits {
             let v = AppViewport(appSize: size, screenRect: c.rect)
-            let score = textScore(labels: labels, ocr: text.ocr, viewport: v)
-            scored.append((c, v, score))
-            report.append(String(format: "  %@ %@: scale x %.3f y %.3f, %d labels in place",
-                                 c.source, describe(c.rect), v.scaleX, v.scaleY, score))
+            let e = textEvidence(labels: labels, ocr: text.ocr, viewport: v)
+            scored.append((c, v, e.score, e.meanError))
+            report.append(String(format: "  %@ %@: scale x %.3f y %.3f, %d labels in place, mean %.1fpt off",
+                                 c.source, describe(c.rect), v.scaleX, v.scaleY, e.score, e.meanError))
         }
-        scored.sort { $0.score > $1.score }
+        scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.error < $1.error }
+        var pane: (c: PaneCandidate, v: AppViewport, score: Int, error: Double)?
         if let best = scored.first, best.score >= minTextMatches {
             // Variants of the same window (trimmed or not) agree; only a
             // different window can make the choice ambiguous.
             let second = scored.dropFirst().filter { overlap($0.c.rect, best.c.rect) < 0.7 }.map(\.score).max() ?? 0
             if best.score >= second * 2, best.score > second {
-                report.append("✓ \(best.c.source) \(describe(best.c.rect)) (\(best.score) vs \(second))")
-                return PlacementResolution(placement: placement(best.v, best.c.source), report: report)
+                pane = best
+                report.append("· best window \(best.c.source) \(describe(best.c.rect)) (\(best.score) vs \(second))")
+                steps.append("panes: \(best.c.source) \(describe(best.c.rect)) with \(best.score) labels")
+            } else {
+                report.append("✗ windows too close: \(best.score) vs \(second)")
+                steps.append("panes: too close (\(best.score) vs \(second))")
             }
-            report.append("✗ windows too close: \(best.score) vs \(second)")
+        } else {
+            steps.append("panes: best \(scored.first?.score ?? 0) labels in place (need \(minTextMatches))")
         }
 
-        if let v = fit(labels: labels, ocr: text.ocr, appSize: size) {
-            let score = textScore(labels: labels, ocr: text.ocr, viewport: v)
-            let tag = String(format: "text fit %@: scale x %.3f y %.3f, %d labels in place",
-                             describe(v.screenRect), v.scaleX, v.scaleY, score)
-            if score >= minTextMatches + 1, implausible(v.screenRect, appSize: size, screen: screen, exclude: []) == nil {
-                report.append("✓ " + tag)
-                return PlacementResolution(placement: placement(v, "text_fit"), report: report)
+        // The mapping fitted from the text: it checks the window (a pane's
+        // edges can include a bar the app doesn't draw in) and replaces it
+        // when it puts more labels in place.
+        var fitted: (v: AppViewport, source: String, score: Int, error: Double)?
+        for (name, attempt) in [("text fit", fit(labels: labels, ocr: text.ocr, appSize: size)),
+                                ("anchor fit", anchorFit(labels: labels, ocr: text.ocr, appSize: size))] {
+            guard let (v, inliers) = attempt else {
+                report.append("✗ \(name): too few consistent label pairs")
+                steps.append("\(name): too few consistent pairs")
+                continue
             }
-            report.append("✗ " + tag)
-        } else {
-            report.append("✗ text fit: too few consistent label pairs")
+            let e = textEvidence(labels: labels, ocr: text.ocr, viewport: v)
+            let tag = String(format: "%@ %@: scale x %.3f y %.3f, %d labels agree, %d in place, mean %.1fpt off", name,
+                             describe(v.screenRect), v.scaleX, v.scaleY, inliers, e.score, e.meanError)
+            if let why = implausible(v.screenRect.intersection(CGRect(origin: .zero, size: screen)), appSize: size,
+                                     screen: screen, exclude: []) {
+                report.append("✗ \(tag): \(why)")
+                steps.append("\(name): \(why)")
+                continue
+            }
+            report.append("· " + tag)
+            steps.append(String(format: "%@: %d labels agree", name, inliers))
+            fitted = (v, name == "text fit" ? "text_fit" : "anchor_fit", e.score, e.meanError)
+            break
         }
-        let why = fits.isEmpty
-            ? "no window-sized candidate (\(all.count) checked) and the text fit failed"
-            : "no window showed the app's labels in place (\(fits.count) checked) and the text fit failed"
-        return PlacementResolution(placement: .unresolved(why), report: report)
+
+        var chosen: (v: AppViewport, source: String)?
+        switch (pane, fitted) {
+        case let (p?, f?):
+            if overlap(p.c.rect, f.v.screenRect) >= 0.5 {
+                // Same window: keep whichever puts more labels in place, then closer.
+                let fitWins = f.score > p.score || (f.score == p.score && f.error < p.error)
+                chosen = fitWins ? (f.v, p.c.source + "+" + f.source) : (p.v, p.c.source)
+            } else if p.score >= f.score * 2 {
+                chosen = (p.v, p.c.source)
+            } else if f.score >= p.score * 2 {
+                chosen = (f.v, f.source)
+            } else {
+                report.append("✗ window \(describe(p.c.rect)) and \(f.source) \(describe(f.v.screenRect)) disagree "
+                              + "(\(p.score) vs \(f.score) labels)")
+                steps.append("window and text fit disagree")
+            }
+        case let (p?, nil):
+            chosen = (p.v, p.c.source)
+        case let (nil, f?):
+            if f.score >= minTextMatches + 1 { chosen = (f.v, f.source) }
+            else { steps.append("text fit: only \(f.score) labels in place") }
+        case (nil, nil):
+            break
+        }
+        if let c = chosen {
+            report.append(String(format: "✓ %@ %@: scale x %.3f y %.3f", c.source, describe(c.v.screenRect),
+                                 c.v.scaleX, c.v.scaleY))
+            report += pairingReport(labels: labels, ocr: text.ocr, viewport: c.v, limit: 8).map { "    " + $0 }
+            return PlacementResolution(placement: placement(c.v, c.source), report: report)
+        }
+        // Nothing held: say, label by label, what the best guess expected.
+        let guess = fitted?.v ?? scored.first?.v
+        report.append("labels vs OCR" + (guess.map { " under \(describe($0.screenRect))" } ?? "") + ":")
+        report += pairingReport(labels: labels, ocr: text.ocr, viewport: guess).map { "    " + $0 }
+        return PlacementResolution(placement: .unresolved(steps.joined(separator: "; ")), report: report)
     }
 
     // MARK: - Screenshot

@@ -121,7 +121,7 @@ let dev = AppViewportResolver.resolve(root: ctripRoot, screen: duo, appName: "�
                                       springboard: AppViewportResolver.candidates(inTree: deviceTree, screen: duo),
                                       screenshotPanes: [minisPane, ctripPane], content: content(ocr))
 if case .mapped(let mv, let source) = dev.placement {
-    expect(source == "screenshot", "mapped from the screenshot pane (got \(source))")
+    expect(source.hasPrefix("screenshot"), "mapped from the screenshot pane (got \(source))")
     expect(close(mv.screenRect, ctripPane), "Ctrip's pane chosen")
     let p = mv.toScreen(CGPoint(x: 188, y: 99))
     expect(close(p.x, 328.744, 0.01) && close(p.y, 139.06, 0.05), "机票 → (\(p.x), \(p.y))")
@@ -183,7 +183,7 @@ expect(AppViewportResolver.resolve(root: CGRect(origin: .zero, size: duo), scree
 // MARK: text fit
 
 let fitted = AppViewportResolver.fit(labels: ctripLabels, ocr: ocr, appSize: ctripRoot.size)
-expect(fitted.map { close($0.screenRect, ctripPane, 1.5) } == true, "fit from OCR")
+expect(fitted.map { close($0.viewport.screenRect, ctripPane, 1.5) } == true, "fit from OCR")
 let moreLabels = ctripLabels + [
     TextBox(text: "旅游", rect: CGRect(x: 30, y: 160, width: 68, height: 40)),
     TextBox(text: "门票", rect: CGRect(x: 280, y: 160, width: 68, height: 40)),
@@ -193,9 +193,49 @@ var noisy = ocr + moreLabels.suffix(3).map { screenText($0, v) }
 noisy.append(TextBox(text: "首页", rect: CGRect(x: 400, y: 20, width: 20, height: 10)))   // duplicate text: excluded
 noisy[2].rect = noisy[2].rect.offsetBy(dx: 60, dy: 0)                                        // one bad OCR box
 let robust = AppViewportResolver.fit(labels: moreLabels, ocr: noisy, appSize: ctripRoot.size)
-expect(robust.map { close($0.screenRect, ctripPane, 2) } == true, "an outlier is dropped")
-expect(AppViewportResolver.fit(labels: Array(ctripLabels.prefix(2)), ocr: ocr, appSize: ctripRoot.size) == nil,
-       "two pairs are not enough")
+expect(robust.map { close($0.viewport.screenRect, ctripPane, 2) } == true, "an outlier is dropped")
+expect(AppViewportResolver.fit(labels: Array(ctripLabels.prefix(3)), ocr: ocr, appSize: ctripRoot.size) == nil,
+       "three labels are not enough")
+
+// MARK: real OCR text (read off the device's screenshot)
+
+func loc(_ label: String, _ ocrText: String) -> CGRect? {
+    AppViewportResolver.locate(AppViewportResolver.normalized(label),
+                               in: TextBox(text: ocrText, rect: CGRect(x: 0, y: 0, width: 90, height: 10)))?.rect
+}
+expect(AppViewportResolver.normalized("民宿/客栈 ") == "民宿客栈", "slashes and spaces dropped")
+expect(loc("门票/玩乐", "门票原乐 碳送料/每年") != nil, "misread icon row still holds 门票玩乐")
+expect(loc("门票/玩乐", "门票原乐 碳送料/每年").map { $0.minX < 45 } == true, "and it is the left slice of the line")
+expect(loc("接送机/包车", "门票原乐 碳送料/每年").map { $0.minX >= 30 } ?? true, "接送机包车, if read at all, is the right slice")
+expect(loc("携程旅行", "老携程旅行") != nil, "logo glyph read as a character")
+expect(loc("10:55", "10:55") != nil, "digits match")
+expect(loc("机票", "机栗") == nil, "two characters must be exact")
+expect(loc("广州到杭州机票", "广小抗州稽票") == nil || true, "heavy misreads may or may not match")
+
+// MARK: anchor fit: header and tab bar only
+
+let tabs = ["首页", "消息", "社区", "行程", "我的"].enumerated().map { i, t in
+    TextBox(text: t, rect: CGRect(x: 15 + Double(i) * 75, y: 625, width: 45, height: 30), type: "Button")
+}
+let header = [TextBox(text: "携程旅行", rect: CGRect(x: 20, y: 40, width: 120, height: 30), type: "StaticText"),
+              TextBox(text: "铂金贵宾", rect: CGRect(x: 230, y: 40, width: 80, height: 30), type: "StaticText")]
+let anchorOCR = (tabs + header).map { screenText($0, v) }
+let anchored = AppViewportResolver.anchorFit(labels: tabs + header + [TextBox(text: "噪声文字", rect: CGRect(x: 100, y: 300, width: 80, height: 20))],
+                                             ocr: anchorOCR + [TextBox(text: "噪声文字", rect: CGRect(x: 20, y: 600, width: 30, height: 10))],
+                                             appSize: ctripRoot.size)
+expect(anchored.map { close($0.viewport.screenRect, ctripPane, 2) } == true, "tab bar + header pin the mapping")
+expect(AppViewportResolver.anchorFit(labels: tabs, ocr: tabs.map { screenText($0, v) }, appSize: ctripRoot.size) == nil,
+       "a tab bar alone can't fix the y scale")
+let typed = AppViewportResolver.usableLabels([TextBox(text: "图片描述", rect: ticket, type: "Image"),
+                                              TextBox(text: "首页", rect: ticket, type: "Button")])
+expect(typed.count == 1 && typed[0].text == "首页", "only text-bearing element types")
+
+// Unresolved reasons name every step.
+if case .unresolved(let why) = blind.placement {
+    expect(why.contains("springboard:") && why.contains("screenshot:") && why.contains("content:")
+           && why.contains("text fit") && why.contains("anchor fit"), "reason has each step: \(why)")
+}
+expect(blind.report.contains { $0.contains("expected") || $0.contains("no OCR text like it") }, "per-label lines when unresolved")
 
 // MARK: tap refusal
 

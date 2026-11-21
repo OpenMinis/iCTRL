@@ -606,6 +606,7 @@ Run the validation/timing tests on a Mac with the Swift toolchain:
 ```sh
 ./Scripts/test-continuous-drag.sh
 ./Scripts/test-app-viewport.sh     # split-view coordinate mapping
+./Scripts/replay-split-view.sh shot.jpg [page_source.txt]   # replay one device screen offline
 ```
 
 Notable behaviour:
@@ -627,7 +628,8 @@ Notable behaviour:
   the two axes need not shrink alike (iPhone Duo: 0.49 across, 0.90 down). The
   runner cuts the screenshot into panes at the divider and letterbox bars,
   trusts a pane only once the app's own labels are read (OCR) on screen where
-  that pane would put them — or fits the mapping from those labels directly —
+  that pane would put them, and fits the mapping from those labels (robustly,
+  per axis; header and bottom-bar labels as a last resort) to check or replace it —
   rewrites every frame it reads into whole-screen points, and
   checks each touch against the window: a ref or `bundle_id` tap that would land
   outside it — in the other app — is refused, as is any ref tap while the
