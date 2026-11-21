@@ -305,5 +305,33 @@ expect(AppViewportResolver.darkPanes(luma: white, width: 466, height: 678) == [C
 expect(AppViewportResolver.panes(luma: [], width: 466, height: 678).isEmpty, "short buffer: nothing")
 expect(AppViewportResolver.panes(luma: image(100, 100, fill: 0, rects: []), width: 100, height: 100).isEmpty, "all black: no pane")
 
+// MARK: touch space (iPhone Duo inner panel: native grid is the screen turned)
+
+for r in [TouchRotation.none, .cw, .ccw, .half] {
+    let p = CGPoint(x: 328, y: 101)
+    let back = TouchSpace.toUpright(TouchSpace.toNative(p, rotation: r, screen: duo), rotation: r, screen: duo)
+    expect(close(back.x, p.x, 0.001) && close(back.y, p.y, 0.001), "toUpright inverts toNative (\(r.rawValue))")
+}
+// A clockwise quarter turn, pixel by pixel: [[1,2],[3,4],[5,6]] → [[5,3,1],[6,4,2]].
+let turned = TouchSpace.rotate([1, 2, 3, 4, 5, 6], w: 2, h: 3, .cw)
+expect(turned.w == 3 && turned.h == 2 && turned.px == [5, 3, 1, 6, 4, 2], "cw turn of a 2x3 image: \(turned.px)")
+expect(TouchSpace.rotate([1, 2, 3, 4, 5, 6], w: 2, h: 3, .ccw).px == [2, 4, 6, 1, 3, 5], "ccw turn")
+// The device: the capture's raw buffer matched the upright screen turned
+// clockwise. 机票 at (328,101) is injected at (577,328) in that grid; sent
+// unturned, the panel read (328,101) as native and the finger landed at
+// (101,350) upright — inside Minis, which is what changed on screen.
+expect(TouchSpace.toNative(CGPoint(x: 328, y: 101), rotation: .cw, screen: duo) == CGPoint(x: 577, y: 328), "机票 in the native grid")
+let landed = TouchSpace.toUpright(CGPoint(x: 328, y: 101), rotation: .cw, screen: duo)
+expect(landed == CGPoint(x: 101, y: 350) && minisPane.contains(landed), "the unturned tap landed in Minis")
+// Detection by pixels, every way round.
+var pattern = [UInt8](repeating: 0, count: 40 * 60)
+for i in pattern.indices { pattern[i] = UInt8((i * 37 + (i / 40) * 11) % 251) }
+for r in [TouchRotation.none, .cw, .ccw, .half] {
+    let raw = TouchSpace.rotate(pattern, w: 40, h: 60, r)
+    let d = TouchSpace.detect(upright: pattern, uw: 40, uh: 60, raw: raw.px, rw: raw.w, rh: raw.h)
+    expect(d?.rotation == r && d?.difference == 0, "detects \(r.rawValue) (got \(String(describing: d)))")
+}
+expect(TouchSpace.detect(upright: pattern, uw: 40, uh: 60, raw: [], rw: 7, rh: 9) == nil, "no fitting size: nil")
+
 print("AppViewport: \(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

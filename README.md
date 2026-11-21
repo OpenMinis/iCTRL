@@ -637,6 +637,13 @@ Notable behaviour:
   with its window and mapping; `point_width`/`point_height` stay the whole
   screen. `swipe`, `page` and `scroll` still aim at the screen centre, so in
   split view swipe by coordinates inside the target pane.
+- **Turned panels** — an iPhone Duo's inner display is landscape underneath:
+  screen captures come back in that native grid with a flag to turn them
+  upright. The runner reads captures upright, works out from the pixels how the
+  panel is turned, and turns every injected touch the same way
+  (`device_info.touch_space`, and `touch` in tap replies, show both points).
+  `config{touch_space:"screen"}` turns that off; `cw`/`ccw`/`half` force a turn
+  for testing.
 
 `GET /`, `GET /remote` (browser control page), `GET /stream` (live H.264),
 `GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.

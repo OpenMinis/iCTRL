@@ -163,6 +163,7 @@ class ActionHandler {
             guard let self = self else { return nil }
             return self.resolvePlacement(bundleId: bid, root: root, label: label).dictionary
         }
+        TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }
     }
 
     /// The app actually in front, or nil if it can't be told.
@@ -328,6 +329,7 @@ class ActionHandler {
         }
         cachedPointSize = frame
         ForegroundApp.setScreenSize(frame.size)
+        TouchInjection.screen = frame.size
         return frame
     }
 
@@ -563,6 +565,45 @@ class ActionHandler {
         format.scale = image.scale
         format.opaque = true
         return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }.cgImage
+    }
+
+    /// How the panel's native grid is turned against the upright screen, read
+    /// off a capture: its raw buffer against the same capture drawn upright.
+    /// Touch injection uses the native grid, so taps are turned the same way.
+    private func detectTouchRotation() -> (TouchRotation, String)? {
+        guard cachedPointSize != nil else { return nil }
+        var image: UIImage?
+        _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+        guard let img = image, let raw = img.cgImage else { return nil }
+        var info = "capture \(Int(img.size.width))x\(Int(img.size.height))pt, raw \(raw.width)x\(raw.height), "
+            + "orientation \(img.imageOrientation.rawValue)"
+        guard img.imageOrientation != .up else {
+            iCTRLUITests.logBuffer.append("👆 touch space: screen (\(info))")
+            return (.none, info)
+        }
+        guard let upright = Self.uprightCGImage(img) else { return (.none, info + ", not turned upright") }
+        func grey(_ cg: CGImage, _ w: Int, _ h: Int) -> [UInt8] {
+            var px = [UInt8](repeating: 0, count: w * h)
+            _ = px.withUnsafeMutableBytes { buf -> Bool in
+                guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                ctx.interpolationQuality = .medium
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            return px
+        }
+        let uw = 60, uh = max(1, Int((60 * Double(upright.height) / Double(upright.width)).rounded()))
+        let quarter = (raw.width > raw.height) != (upright.width > upright.height)
+        let (rw, rh) = quarter ? (uh, uw) : (uw, uh)
+        guard let d = TouchSpace.detect(upright: grey(upright, uw, uh), uw: uw, uh: uh,
+                                        raw: grey(raw, rw, rh), rw: rw, rh: rh) else {
+            return (.none, info + ", no turn fits")
+        }
+        info += String(format: ", panel turned %@ (diff %.1f)", d.rotation.rawValue, d.difference)
+        iCTRLUITests.logBuffer.append("👆 touch space: \(info)")
+        return (d.rotation, info)
     }
 
     /// The screen as one luma byte per point.
@@ -1684,6 +1725,10 @@ class ActionHandler {
         ]
         // Split view: each app in front and where it is drawn. The fields
         // above stay the whole screen — the space taps and screenshots use.
+        let turn = TouchInjection.rotation()
+        result["touch_space"] = .object(["mode": .string(TouchInjection.mode.rawValue),
+                                         "injected_as": .string(turn == .none ? "screen" : "panel-" + turn.rawValue),
+                                         "detail": .string(TouchInjection.detail)])
         result["split_screen"] = .bool(layout.split)
         result["app_frames"] = .array(layout.frames)
         if layout.split {
@@ -1984,7 +2029,9 @@ class ActionHandler {
             lastTapTarget = (hit.label, bid, nowMonotonic)
             let r = fastHandler.fastTap(x: cx, y: cy)
             if r.1 == nil {
-                return (["message": .string("Tapped ref \(refId) ('\(hit.label.isEmpty ? hit.identifier : hit.label)') at (\(Int(cx)),\(Int(cy)))")], nil)
+                var out: [String: JSONValue] = ["message": .string("Tapped ref \(refId) ('\(hit.label.isEmpty ? hit.identifier : hit.label)') at (\(Int(cx)),\(Int(cy)))")]
+                out["touch"] = r.0?["touch"]
+                return (out, nil)
             }
         }
         // Prefer a stable element ref if provided (re-resolves the live element).
@@ -2016,7 +2063,9 @@ class ActionHandler {
                 guard nativeActionsSafe(for: refBid) else { return (nil, e) }
                 el!.tap()
             }
-            return (["message": .string("Tapped ref \(refId) ('\(label)') at (\(Int(cx)),\(Int(cy)))")], nil)
+            var out: [String: JSONValue] = ["message": .string("Tapped ref \(refId) ('\(label)') at (\(Int(cx)),\(Int(cy)))")]
+            out["touch"] = r.0?["touch"]
+            return (out, nil)
         }
 
         guard let x = cmd.x, let y = cmd.y else {
@@ -8193,10 +8242,11 @@ class ActionHandler {
             if let error = error { return (nil, error) }
             guard let path = path else { return (nil, .internalError) }
             let record = XCSynthesizedEventRecord(name: "Continuous Path Drag")
-            let touch = XCPointerEventPath(forTouchAt: path.points[0], offset: 0.0)
+            iCTRLUITests.logBuffer.append(TouchInjection.describe(path.points[0], "drag path from"))
+            let touch = XCPointerEventPath(forTouchAt: TouchInjection.point(path.points[0]), offset: 0.0)
             touch.pressDown(atOffset: 0.0)
             for sample in path.samples {
-                touch.move(to: sample.point, atOffset: sample.offset)
+                touch.move(to: TouchInjection.point(sample.point), atOffset: sample.offset)
             }
             touch.liftUp(atOffset: path.duration + 0.05)
             record.add(touch)
@@ -8240,9 +8290,10 @@ class ActionHandler {
         let eventRecord = XCSynthesizedEventRecord(name: "Drag")
         let startPoint = CGPoint(x: fromX, y: fromY)
         let endPoint = CGPoint(x: toX, y: toY)
-        let eventPath = XCPointerEventPath(forTouchAt: startPoint, offset: 0.0)
+        iCTRLUITests.logBuffer.append(TouchInjection.describe(startPoint, "drag from") + " to (\(Int(toX)),\(Int(toY)))")
+        let eventPath = XCPointerEventPath(forTouchAt: TouchInjection.point(startPoint), offset: 0.0)
         eventPath.pressDown(atOffset: 0.0)
-        eventPath.move(to: endPoint, atOffset: duration)
+        eventPath.move(to: TouchInjection.point(endPoint), atOffset: duration)
         eventPath.liftUp(atOffset: duration + 0.05)
         eventRecord.add(eventPath)
 

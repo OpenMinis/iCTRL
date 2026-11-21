@@ -27,6 +27,7 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "nearby_discovery", type: "boolean", required: false, description: "Advertise to nearby Apple devices over peer-to-peer Wi-Fi (needs allow_remote_access). Switching it on is accepted only from this device (the iCTRL app or USB); switching it off from anyone"),
                 RPCParamDef(name: "device_name", type: "string", required: false, description: "Name advertised to nearby (peer-to-peer) clients, at most 63 bytes; \"\" restores the default (model plus a short device id)"),
                 RPCParamDef(name: "stop_server", type: "boolean", required: false, description: "true = stop the service (stops listening ~1s after replying). Re-launch the runner to restart; tokens persist."),
+                RPCParamDef(name: "touch_space", type: "string", required: false, description: "How tap/swipe/drag points are injected: auto (default; turned to match the panel when screen captures show its native grid is turned, e.g. iPhone Duo inner display), screen (never turned), or cw/ccw/half (always turned that way, for testing). Persisted."),
             ],
             returns: "{allow_remote_access, listen_port, address, restarted, device_name, lan_addresses, ipv4_interfaces, nearby:{enabled, advertising, status, interface, name, device_id, port}, active_sessions, sessions:[{session_id, client_name, tok, granted_at, last_active_at, expires_at, last_address, last_via: local (this device or USB) | lan | nearby (AWDL) | vpn | cellular | other}], cleared_sessions}"
         ),
@@ -378,7 +379,7 @@ struct RPCMethodRegistry {
     /// release that added the encrypted auth channel plus the docs/Skill,
     /// clear-text, page-source, and reliability improvements. Single source of
     /// truth for /schema AND device_info.
-    static let serverVersion = "1.98.20"
+    static let serverVersion = "1.98.21"
 
     /// When this binary was built, as "YYYY-MM-DD HH:MM".
     ///

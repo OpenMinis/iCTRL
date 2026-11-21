@@ -22,7 +22,7 @@ class FastActionHandler {
         let record = XCSynthesizedEventRecord(name: "Key Taps")
         for (i, p) in points.enumerated() {
             let t = Double(i) * gap
-            let path = XCPointerEventPath(forTouchAt: p, offset: t)
+            let path = XCPointerEventPath(forTouchAt: TouchInjection.point(p), offset: t)
             path.pressDown(atOffset: t)
             path.liftUp(atOffset: t + 0.04)
             record.add(path)
@@ -35,14 +35,20 @@ class FastActionHandler {
         lastTap = (CGPoint(x: x, y: y), Date())
         let eventRecord = XCSynthesizedEventRecord(name: "Fast Tap")
         let point = CGPoint(x: x, y: y)
-        let eventPath = XCPointerEventPath(forTouchAt: point, offset: 0.0)
+        // Upright screen point in, the panel's own grid out (see TouchSpace).
+        iCTRLUITests.logBuffer.append(TouchInjection.describe(point, "tap"))
+        let eventPath = XCPointerEventPath(forTouchAt: TouchInjection.point(point), offset: 0.0)
         eventPath.pressDown(atOffset: 0.0)
         eventPath.liftUp(atOffset: 0.05)
         eventRecord.add(eventPath)
 
         do {
             try eventRecord.synthesize()
-            return (["message": .string("Fast tapped at (\(x), \(y))")], nil)
+            let n = TouchInjection.point(point)
+            return (["message": .string("Fast tapped at (\(x), \(y))"),
+                     "touch": .object(["x": .double(x), "y": .double(y),
+                                       "injected_x": .double(Double(n.x)), "injected_y": .double(Double(n.y)),
+                                       "space": .string(n == point ? "screen" : "panel-" + TouchInjection.rotation().rawValue)])], nil)
         } catch {
             return (nil, .serverError("Fast tap failed: \(error.localizedDescription)"))
         }
@@ -70,7 +76,8 @@ class FastActionHandler {
         lastTouchPoint = CGPoint(x: x, y: y)
         let eventRecord = XCSynthesizedEventRecord(name: "Fast Double Tap")
         let point = CGPoint(x: x, y: y)
-        let eventPath = XCPointerEventPath(forTouchAt: point, offset: 0.0)
+        iCTRLUITests.logBuffer.append(TouchInjection.describe(point, "double tap"))
+        let eventPath = XCPointerEventPath(forTouchAt: TouchInjection.point(point), offset: 0.0)
         eventPath.pressDown(atOffset: 0.0)
         eventPath.liftUp(atOffset: 0.05)
         eventPath.pressDown(atOffset: 0.12)   // 70ms gap — well inside the window
@@ -91,7 +98,8 @@ class FastActionHandler {
     func fastLongPress(x: Double, y: Double, duration: Double) -> ([String: JSONValue]?, JSONRPCError?) {
         lastTouchPoint = CGPoint(x: x, y: y)
         let eventRecord = XCSynthesizedEventRecord(name: "Fast Long Press")
-        let point = CGPoint(x: x, y: y)
+        iCTRLUITests.logBuffer.append(TouchInjection.describe(CGPoint(x: x, y: y), "long press"))
+        let point = TouchInjection.point(CGPoint(x: x, y: y))
         let eventPath = XCPointerEventPath(forTouchAt: point, offset: 0.0)
         eventPath.pressDown(atOffset: 0.0)
         // Hold with periodic samples at the SAME point. A path that only presses
@@ -123,9 +131,11 @@ class FastActionHandler {
         let eventRecord = XCSynthesizedEventRecord(name: "Fast Swipe")
         let startPoint = CGPoint(x: fromX, y: fromY)
         let endPoint = CGPoint(x: toX, y: toY)
-        let eventPath = XCPointerEventPath(forTouchAt: startPoint, offset: 0.0)
+        iCTRLUITests.logBuffer.append(TouchInjection.describe(startPoint, "swipe from")
+                                      + " to (\(Int(toX)),\(Int(toY)))")
+        let eventPath = XCPointerEventPath(forTouchAt: TouchInjection.point(startPoint), offset: 0.0)
         eventPath.pressDown(atOffset: 0.0)
-        eventPath.move(to: endPoint, atOffset: duration)
+        eventPath.move(to: TouchInjection.point(endPoint), atOffset: duration)
         // A long hold gets stationary samples at the end point. Without them,
         // iOS estimates lift-off velocity from the last moving segment and adds
         // momentum however long the finger rested. With them, a fast drag
@@ -134,7 +144,7 @@ class FastActionHandler {
             var t = duration + 0.04
             var jitter = 0.3   // identical points may be coalesced away
             while t < duration + hold - 0.01 {
-                eventPath.move(to: CGPoint(x: endPoint.x, y: endPoint.y + jitter), atOffset: t)
+                eventPath.move(to: TouchInjection.point(CGPoint(x: endPoint.x, y: endPoint.y + jitter)), atOffset: t)
                 jitter = -jitter
                 t += 0.04
             }

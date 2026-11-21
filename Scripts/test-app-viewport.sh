@@ -6,6 +6,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/ictrl-viewport-tests.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 swiftc -module-cache-path "$tmp/module-cache" \
     "$root/iCTRLUITests/AppViewport.swift" \
+    "$root/iCTRLUITests/TouchSpace.swift" \
     "$root/Tests/AppViewport/main.swift" \
     -o "$tmp/app-viewport-tests"
 "$tmp/app-viewport-tests"
@@ -28,4 +29,8 @@ wired iCTRLUITests/ActionHandler.swift 'return Self.hit(in: body, x: x, y: y, ar
 wired iCTRLUITests/ActionHandler.swift 'viewport: visibleArea(of: bundleId),'
 wired iCTRLUITests/ActionHandler.swift 'result["app_frames"] = .array(layout.frames)'
 wired iCTRLKit/RPCMethod.swift '"split_screen",'
+wired iCTRLUITests/FastActionHandler.swift 'XCPointerEventPath(forTouchAt: TouchInjection.point(point), offset: 0.0)'
+wired iCTRLUITests/FastActionHandler.swift 'eventPath.move(to: TouchInjection.point(endPoint), atOffset: duration)'
+wired iCTRLUITests/ActionHandler.swift 'touch.move(to: TouchInjection.point(sample.point), atOffset: sample.offset)'
+wired iCTRLUITests/ActionHandler.swift 'TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }'
 echo "AppViewport: call sites wired"

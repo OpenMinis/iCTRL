@@ -161,7 +161,18 @@ enum ScreenSettle {
     /// same area always have the same size, also near an edge.
     static func patch(from image: UIImage, in area: CGRect, screen: CGSize) -> Patch? {
         guard let cg = image.cgImage, screen.width > 0, area.width > 0, area.height > 0 else { return nil }
-        let scale = Double(cg.width) / Double(screen.width)
+        // The raw buffer can be the panel's own, turned grid (iPhone Duo inner
+        // display): turn the area the same way before cropping. Which way is
+        // in a patch doesn't matter — two patches are only compared.
+        var area = area, grid = screen
+        let turn = image.imageOrientation == .up ? TouchRotation.none : TouchInjection.detected
+        if turn != .none {
+            let a = TouchSpace.toNative(CGPoint(x: area.minX, y: area.minY), rotation: turn, screen: screen)
+            let b = TouchSpace.toNative(CGPoint(x: area.maxX, y: area.maxY), rotation: turn, screen: screen)
+            area = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+            if turn != .half { grid = CGSize(width: screen.height, height: screen.width) }
+        }
+        let scale = Double(cg.width) / Double(grid.width)
         let r = CGRect(x: area.minX * scale, y: area.minY * scale, width: area.width * scale, height: area.height * scale)
             .intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height)).integral
         guard r.width > 0, r.height > 0, let crop = cg.cropping(to: r) else { return nil }
