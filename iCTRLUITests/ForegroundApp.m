@@ -47,6 +47,14 @@
 @property (nonatomic, readonly) NSString *applicationType;          // "User" / "System"
 @end
 
+// Split view: rewrite a snapshot's frames into screen points (see the
+// "Split view" section at the end of this file).
+static void ICTRLApplyViewportToRoot(id root, NSString *bundleId);
+static void ICTRLApplyCachedViewport(id root, NSString *bundleId);
+/// Whether any app is currently mapped. Checked first on every hot path, so a
+/// full-screen session pays nothing for split-view support.
+static BOOL ICTRLAnyMapped = NO;
+
 @implementation ForegroundApp
 
 + (double)setAXTimeout:(double)seconds {
@@ -428,6 +436,7 @@
             id snap = nil;
             @try { snap = [res valueForKey:@"rootElementSnapshot"]; } @catch (__unused NSException *x) { snap = res; }
             if (!snap) continue;
+            ICTRLApplyCachedViewport(snap, bundleId);
             NSInteger m = 0; BOOL t2 = NO;
             NSString *body = [self renderBoundedSnapshot:snap maxDepth:24 maxElements:400 visibleRect:screen
                                             nodesWritten:&m truncated:&t2];
@@ -682,6 +691,7 @@ static id ICTRLDeepestLabelledNode(id snapshot, NSUInteger depth) {
             NSLog(@"iCTRL: safeSnapshot error: %@", err.localizedDescription);
             return nil;
         }
+        if (ICTRLAnyMapped) { ICTRLApplyCachedViewport(snap, [self bundleIDOfElement:element]); }
         return snap;
     } @catch (NSException *e) {
         NSLog(@"iCTRL: safeSnapshot caught exception: %@", e.reason);
@@ -788,7 +798,9 @@ static id ICTRLDeepestLabelledNode(id snapshot, NSUInteger depth) {
         // The call returns a request-result wrapper, not the snapshot itself.
         SEL rootSel = NSSelectorFromString(@"rootElementSnapshot");
         if (![result respondsToSelector:rootSel]) { return nil; }
-        return [result performSelector:rootSel];
+        id root = [result performSelector:rootSel];
+        ICTRLApplyViewportToRoot(root, bundleId);
+        return root;
     } @catch (__unused NSException *e) {
         return nil;
     }
@@ -1130,15 +1142,17 @@ static void ICTRLCollect(id node, NSInteger depth, ICTRLLocateCtx *ctx,
     // Content band = screen minus nav/status bars on top and tab/toolbars at the
     // bottom — same rules as page_source's coverage measure, read from the tree
     // because the bars differ per device and per app.
-    CGFloat h = viewport.size.height;
-    CGFloat top = 0, bottom = h;
+    // Relative to the viewport's origin: in split view it is the app's pane,
+    // not the whole screen.
+    CGFloat h = viewport.size.height, y0 = viewport.origin.y;
+    CGFloat top = y0, bottom = y0 + h;
     for (NSArray *b in bars) {
         NSInteger t = [b[0] integerValue];
         CGRect f = [b[1] CGRectValue];
         if (f.size.height <= 0 || f.size.height >= h * 0.4 || !ICTRLRectVisible(f, viewport)) { continue; }
         BOOL topBar = (t == 21 || t == 25);
-        if (topBar && CGRectGetMaxY(f) > top && f.origin.y < h * 0.3) { top = CGRectGetMaxY(f); }
-        if (!topBar && f.origin.y < bottom && CGRectGetMaxY(f) > h * 0.7) { bottom = f.origin.y; }
+        if (topBar && CGRectGetMaxY(f) > top && f.origin.y < y0 + h * 0.3) { top = CGRectGetMaxY(f); }
+        if (!topBar && f.origin.y < bottom && CGRectGetMaxY(f) > y0 + h * 0.7) { bottom = f.origin.y; }
     }
 
     // Visibility: 0 = centre inside the content band (or on a bar, where it is
@@ -1148,7 +1162,7 @@ static void ICTRLCollect(id node, NSInteger depth, ICTRLLocateCtx *ctx,
         NSInteger vis = 2;
         if (ICTRLRectVisible(f, viewport)) {
             CGFloat mx = CGRectGetMidX(f), my = CGRectGetMidY(f);
-            BOOL centreOn = mx >= 0 && mx <= viewport.size.width && my >= 0 && my <= h;
+            BOOL centreOn = mx >= CGRectGetMinX(viewport) && mx <= CGRectGetMaxX(viewport) && my >= y0 && my <= y0 + h;
             BOOL inBand = my > top && my < bottom;
             vis = (centreOn && (inBand || [c[@"in_chrome"] boolValue])) ? 0 : 1;
         }
@@ -1722,6 +1736,234 @@ static NSString *ICTRLProbeSelectorName = nil;
         out[@"fatal"] = e.reason ?: @"?";
     }
     return out;
+}
+
+// MARK: - Split view
+//
+// Full screen, an app's tree is in screen points. In split view (iPhone Duo,
+// iPad) an app can report it in its own coordinates: an iPhone-only app shown
+// scaled in the right pane still says its root is {{0, 0}, {375, 667}}, and a
+// tap at one of its frames lands wherever those numbers fall on the whole
+// screen — in the other app. So every snapshot of such an app has its frames
+// rewritten into screen points as it is taken, and every reader (render,
+// locate, hit, find, refs) sees one coordinate space: the one taps use.
+//
+// Where the app is drawn is worked out in Swift (AppViewportResolver) and
+// cached here per bundle id.
+
+static CGSize ICTRLScreenSize = {0, 0};
+static NSDictionary * _Nullable (^ICTRLViewportResolver)(NSString *, CGRect, NSString *) = nil;
+static NSMutableDictionary<NSString *, NSDictionary *> *ICTRLViewports = nil;
+static BOOL ICTRLResolving = NO;
+static char kICTRLViewportApplied;
+
+static NSTimeInterval ICTRLNow(void) { return [NSProcessInfo processInfo].systemUptime; }
+
+static CGRect ICTRLFrameOfNode(id node) {
+    CGRect f = CGRectZero;
+    @try {
+        SEL s = NSSelectorFromString(@"frame");
+        if (![node respondsToSelector:s]) { return f; }
+        NSMethodSignature *sig = [node methodSignatureForSelector:s];
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.selector = s; [inv invokeWithTarget:node];
+        [inv getReturnValue:&f];
+    } @catch (__unused NSException *e) {}
+    return f;
+}
+
+static NSInteger ICTRLTypeOfNode(id node) {
+    NSString *l = nil, *i = nil, *v = nil; NSInteger t = 0; CGRect f = CGRectZero;
+    ICTRLReadNode(node, &l, &i, &v, &t, &f);
+    return t;
+}
+
+static void ICTRLStoreViewport(NSString *bid, NSDictionary *entry) {
+    @synchronized ([ForegroundApp class]) {
+        if (!ICTRLViewports) { ICTRLViewports = [NSMutableDictionary dictionary]; }
+        ICTRLViewports[bid] = entry;
+        BOOL any = NO;
+        for (NSDictionary *e in ICTRLViewports.allValues) {
+            if ([e[@"state"] isEqualToString:@"mapped"]) { any = YES; break; }
+        }
+        ICTRLAnyMapped = any;
+    }
+}
+
+static NSDictionary *ICTRLCachedViewport(NSString *bid) {
+    if (!bid.length) { return nil; }
+    @synchronized ([ForegroundApp class]) { return ICTRLViewports[bid]; }
+}
+
+/// How long a placement is trusted: the divider can be dragged, and an app
+/// shown scaled keeps the same root size wherever it moves.
+static NSTimeInterval ICTRLViewportTTL(NSDictionary *e) {
+    NSString *state = e[@"state"];
+    if ([state isEqualToString:@"full_screen"]) { return 3; }
+    if ([state isEqualToString:@"unresolved"]) { return 1; }
+    return 3;
+}
+
+/// The placement of `bid` whose root reads `root`: from the root alone when it
+/// fills the screen, else from the cache, else from the resolver.
+static NSDictionary *ICTRLPlacementFor(NSString *bid, CGRect root, NSString *label) {
+    CGSize screen = ICTRLScreenSize;
+    if (screen.width <= 0 || screen.height <= 0 || !bid.length || root.size.width <= 0) { return nil; }
+    BOOL atOrigin = fabs(root.origin.x) <= 2 && fabs(root.origin.y) <= 2;
+    BOOL fills = fabs(root.size.width - screen.width) <= 2 && fabs(root.size.height - screen.height) <= 2;
+    NSDictionary *cached = ICTRLCachedViewport(bid);
+    if (atOrigin && fills) {
+        // The common case: no resolver, no allocation unless the state changed.
+        if (![cached[@"state"] isEqualToString:@"full_screen"]) {
+            ICTRLStoreViewport(bid, @{ @"state": @"full_screen", @"at": @(ICTRLNow()),
+                                      @"root_w": @(root.size.width), @"root_h": @(root.size.height) });
+        }
+        return ICTRLCachedViewport(bid);
+    }
+    if (cached && fabs([cached[@"root_w"] doubleValue] - root.size.width) < 0.5
+        && fabs([cached[@"root_h"] doubleValue] - root.size.height) < 0.5
+        && fabs([cached[@"root_x"] doubleValue] - root.origin.x) < 0.5
+        && ICTRLNow() - [cached[@"at"] doubleValue] < ICTRLViewportTTL(cached)) {
+        return cached;
+    }
+    NSDictionary * _Nullable (^resolver)(NSString *, CGRect, NSString *) = nil;
+    @synchronized ([ForegroundApp class]) {
+        // The resolver snapshots SpringBoard, which comes back through here;
+        // it fills the screen and returns above, but never recurse regardless.
+        if (ICTRLResolving) { return cached; }
+        resolver = ICTRLViewportResolver;
+        if (resolver) { ICTRLResolving = YES; }
+    }
+    if (!resolver) { return cached; }
+    NSDictionary *d = nil;
+    @try { d = resolver(bid, root, label ?: @""); } @catch (__unused NSException *e) { d = nil; }
+    @synchronized ([ForegroundApp class]) { ICTRLResolving = NO; }
+    if (![d isKindOfClass:[NSDictionary class]]) { return cached; }
+    NSMutableDictionary *entry = [d mutableCopy];
+    entry[@"at"] = @(ICTRLNow());
+    entry[@"root_w"] = @(root.size.width);
+    entry[@"root_h"] = @(root.size.height);
+    entry[@"root_x"] = @(root.origin.x);
+    ICTRLStoreViewport(bid, entry);
+    return entry;
+}
+
+static void ICTRLMapTree(id node, CGFloat ox, CGFloat oy, CGFloat sx, CGFloat sy, NSInteger depth) {
+    if (!node || depth > 256) { return; }
+    CGRect f = ICTRLFrameOfNode(node);
+    CGRect m = CGRectMake(ox + f.origin.x * sx, oy + f.origin.y * sy, f.size.width * sx, f.size.height * sy);
+    // Throws when the class has no settable frame; the caller catches.
+    [node setValue:[NSValue valueWithCGRect:m] forKey:@"frame"];
+    SEL s = NSSelectorFromString(@"children");
+    if (![node respondsToSelector:s]) { return; }
+    id kids = [node performSelector:s];
+    if (![kids isKindOfClass:[NSArray class]]) { return; }
+    for (id k in (NSArray *)kids) { ICTRLMapTree(k, ox, oy, sx, sy, depth + 1); }
+}
+
+/// Rewrite a snapshot's frames with a mapped placement. A snapshot that can't
+/// be rewritten leaves the app unresolved, so taps by its frames are refused
+/// rather than sent to the wrong place.
+static void ICTRLMapSnapshot(id root, NSString *bid, NSDictionary *p) {
+    if (![p[@"state"] isEqualToString:@"mapped"]) { return; }
+    if (objc_getAssociatedObject(root, &kICTRLViewportApplied)) { return; }
+    CGFloat aw = [p[@"app_w"] doubleValue], ah = [p[@"app_h"] doubleValue];
+    if (aw <= 0 || ah <= 0) { return; }
+    CGFloat sx = [p[@"w"] doubleValue] / aw, sy = [p[@"h"] doubleValue] / ah;
+    CGFloat ox = [p[@"x"] doubleValue], oy = [p[@"y"] doubleValue];
+    NSString *failure = nil;
+    @try {
+        CGRect before = ICTRLFrameOfNode(root);
+        ICTRLMapTree(root, ox, oy, sx, sy, 0);
+        // A getter that ignores the stored value would leave app coordinates
+        // behind while the state said screen points: check it took.
+        CGRect after = ICTRLFrameOfNode(root);
+        if (fabs(after.origin.x - (ox + before.origin.x * sx)) > 0.5
+            || fabs(after.size.width - before.size.width * sx) > 0.5) {
+            failure = @"the rewritten frames did not stick";
+        } else {
+            objc_setAssociatedObject(root, &kICTRLViewportApplied, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } @catch (NSException *e) {
+        failure = [NSString stringWithFormat:@"the app's frames could not be rewritten (%@)", e.reason ?: e.name];
+    }
+    if (failure) {
+        NSMutableDictionary *u = [p mutableCopy];
+        u[@"state"] = @"unresolved";
+        u[@"reason"] = failure;
+        ICTRLStoreViewport(bid, u);
+    }
+}
+
+/// For a snapshot taken at the application element (its root is the app).
+static void ICTRLApplyViewportToRoot(id root, NSString *bid) {
+    if (!root || !bid.length || ICTRLScreenSize.width <= 0) { return; }
+    if (objc_getAssociatedObject(root, &kICTRLViewportApplied)) { return; }
+    NSString *label = nil, *ident = nil, *value = nil; NSInteger type = 0; CGRect f = CGRectZero;
+    ICTRLReadNode(root, &label, &ident, &value, &type, &f);
+    ICTRLMapSnapshot(root, bid, ICTRLPlacementFor(bid, f, label));
+}
+
+/// For a snapshot of any element: an application root is placed afresh, any
+/// other node uses the app's last placement.
+static void ICTRLApplyCachedViewport(id root, NSString *bid) {
+    if (!root || !bid.length || !ICTRLAnyMapped) { return; }
+    if (ICTRLTypeOfNode(root) == 2) { ICTRLApplyViewportToRoot(root, bid); return; }   // Application
+    ICTRLMapSnapshot(root, bid, [ForegroundApp viewportForBundleID:bid]);
+}
+
++ (void)setScreenSize:(CGSize)size {
+    ICTRLScreenSize = size;
+}
+
++ (void)setViewportResolver:(nullable NSDictionary * _Nullable (^)(NSString *, CGRect, NSString *))resolver {
+    @synchronized ([ForegroundApp class]) { ICTRLViewportResolver = [resolver copy]; }
+}
+
++ (nullable NSDictionary *)viewportForBundleID:(NSString *)bundleId {
+    if (!bundleId.length || ICTRLScreenSize.width <= 0) { return nil; }
+    NSDictionary *cached = ICTRLCachedViewport(bundleId);
+    if (cached && ICTRLNow() - [cached[@"at"] doubleValue] < ICTRLViewportTTL(cached)) { return cached; }
+    // Stale or never seen: one level is enough to read the root and place it.
+    @synchronized ([ForegroundApp class]) { if (ICTRLResolving) { return cached; } }
+    if (cached) {
+        NSMutableDictionary *expired = [cached mutableCopy];
+        expired[@"at"] = @0;   // force the resolver even if the root is unchanged
+        ICTRLStoreViewport(bundleId, expired);
+    }
+    (void)[self boundedSnapshotForBundleID:bundleId maxDepth:1 maxChildren:1];
+    return ICTRLCachedViewport(bundleId) ?: cached;
+}
+
++ (CGRect)screenRect:(CGRect)rect forBundleID:(nullable NSString *)bundleId {
+    if (!ICTRLAnyMapped || !bundleId.length || CGRectIsNull(rect)) { return rect; }
+    NSDictionary *p = ICTRLCachedViewport(bundleId);
+    if (![p[@"state"] isEqualToString:@"mapped"]) { return rect; }
+    CGFloat aw = [p[@"app_w"] doubleValue], ah = [p[@"app_h"] doubleValue];
+    if (aw <= 0 || ah <= 0) { return rect; }
+    CGFloat sx = [p[@"w"] doubleValue] / aw, sy = [p[@"h"] doubleValue] / ah;
+    return CGRectMake([p[@"x"] doubleValue] + rect.origin.x * sx, [p[@"y"] doubleValue] + rect.origin.y * sy,
+                      rect.size.width * sx, rect.size.height * sy);
+}
+
++ (BOOL)splitViewActive {
+    @synchronized ([ForegroundApp class]) {
+        for (NSDictionary *e in ICTRLViewports.allValues) {
+            if (![e[@"state"] isEqualToString:@"full_screen"]) { return YES; }
+        }
+    }
+    return NO;
+}
+
++ (nullable NSString *)bundleIDOfElement:(id)element {
+    if (!element) { return nil; }
+    NSString *bid = [self bundleIDForElement:element];
+    if (bid.length) { return bid; }
+    @try {
+        id app = [element valueForKey:@"application"];
+        if (app && app != element) { bid = [self bundleIDForElement:app]; }
+    } @catch (__unused NSException *e) {}
+    return bid.length ? bid : nil;
 }
 
 @end

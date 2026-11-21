@@ -208,6 +208,34 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)benchmarkSnapshotForBundleID:(NSString *)bundleId
                                                maxDepth:(NSInteger)maxDepth;
 
+// MARK: - Split view
+
+/// The screen's size in points. Until it is set nothing is converted, so a
+/// full-screen session behaves exactly as before.
++ (void)setScreenSize:(CGSize)size;
+
+/// Finds where an app whose root is drawn smaller than the screen sits on it.
+/// Called with the app's bundle id, root frame and root label; returns an
+/// AppPlacement wire dictionary (`state` full_screen | screen_space | mapped |
+/// unresolved, plus x/y/w/h, app_w/app_h, source, reason).
++ (void)setViewportResolver:(nullable NSDictionary * _Nullable (^)(NSString *bundleId, CGRect root,
+                                                                   NSString *label))resolver;
+
+/// The cached placement of an app, refreshed with a one-level snapshot when
+/// stale. nil when unknown (screen size unset, app not running).
++ (nullable NSDictionary *)viewportForBundleID:(NSString *)bundleId;
+
+/// A frame in an app's own coordinates (a live XCUIElement.frame) as screen
+/// points. Unchanged unless that app is in split view and mapped.
++ (CGRect)screenRect:(CGRect)rect forBundleID:(nullable NSString *)bundleId;
+
+/// Whether any app was last seen drawn smaller than the screen (split view).
+/// False for a full-screen session, whose taps then skip every check.
++ (BOOL)splitViewActive;
+
+/// The bundle id of the app an XCUIElement belongs to, or nil.
++ (nullable NSString *)bundleIDOfElement:(id)element;
+
 @end
 
 NS_ASSUME_NONNULL_END

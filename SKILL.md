@@ -1,7 +1,7 @@
 ---
 name: ictrl-phone-control
 description: Control an iPhone over HTTP to automate real apps — tap, type, swipe, read the screen's view tree, launch apps, take screenshots. Use when the user asks to operate a phone, drive an iOS app, automate a mobile task (search a product, check an order, fill a form), or inspect what's on a device's screen. The service is iCTRL, JSON-RPC 2.0 on port 8200; requests are encrypted, so drive it with a client downloaded from the device (a static CLI needing no interpreter, or a Python one) rather than hand-written HTTP.
-skill_version: "1.98.17"
+skill_version: "1.98.18"
 ---
 
 # iCTRL — control an iPhone over HTTP
@@ -82,7 +82,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 ## Timeouts and recovery
 
 - The server answers a UI call after **6s** (15s for `page_source`, `collect`, `screen_text`, `tap_element`, `find_and_tap`) even if still working. UI calls run **one at a time**; a stuck one can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
-- After two timeouts in a row, UI calls are rejected immediately. The message names the stuck call. Recovery: `reset`, then poll `logs` every few seconds until the stuck call ends (typically 15–45s) — not one long sleep — then retry. `reset` can't stop a call already running.
+- After two timeouts in a row, UI calls are rejected at once (the message names the stuck call). Recovery: `reset`, then poll `logs` every few seconds until it ends (typically 15–45s), then retry. `reset` can't stop a running call.
 - **Only `logs`, `config` and `reset` answer while the UI queue is stuck.** `device_info` shares the UI queue, so it's no health probe; use `logs`.
 - Client timeout ≥30s. After restarting your side, reuse the cached key and `bundle_id`s and return via a deep link (`open_url`).
 
@@ -92,7 +92,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 - A `ref` re-resolves the live element at tap time. If its app went to the background (system sheet, another app), the tap is refused at once: *"belongs to X, which is now in the background"*.
 - **Off-screen** → loop `page{direction}` → `find_element` until `in_view`; `moved:false` = the end, it isn't there. `scroll_to_element` is slower (~1.3s a step): only for a target `find_element` called `offscreen`. Its **"NOT anywhere in this view"** = not on this screen at all: stop scrolling.
 - **Text on screen ≠ accessibility label** (common). Copy the label from `page_source`, or use `match:"contains"`. An accessibility `identifier` shown in `page_source` is the most stable `element_id` of all. Duplicate labels → add `element_type`.
-- **Nothing matches but you can see it** → it's a custom control with no label. The failure message lists what *is* on screen. Take its frame from `page_source` and `tap{x,y}`.
+- **Nothing matches but you can see it** → a custom control with no label (the failure lists what *is* on screen). Take its frame from `page_source` and `tap{x,y}`.
 - A coordinate `tap` returns `hit` (the element under the point, sampled before tapping) or `hit_warning` (nothing labelled there: likely empty space). `covering_layer:true`: a dialog/login layer covers the point and got the tap.
 - **Web pages often don't appear in the accessibility tree** (Safari: chrome only, `foreground_is_browser:true`; some in-app web views expose it). Trust `channel.recommended`; on `ocr` use `screenshot` → locate → `tap{x,y}`.
 - A **system alert** over the app (`system_alert:true`) blocks its ref actions. Answer it: `find_element{element_id:"<button>", bundle_id:"com.apple.springboard"}` → `tap{ref}`.
@@ -109,23 +109,23 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 ## Reading the screen
 
-- **Default: `page_source{visible_only:true, max_children:50}`** — on-screen nodes only, well under 1s even on long feeds. Omit `visible_only` only when you need off-screen structure.
+- **Default: `page_source{visible_only:true, max_children:50}`** — on-screen nodes only, well under 1s even on long feeds.
 - `filter:{text|label|type:"…"}` returns matching nodes + ancestors — cheap harvesting of repeated values (prices, titles).
 - **`tree_growth:true`**: the list keeps rows you scrolled past; iCTRL then reads only its visible cells (`visible_cells`). Long reads: `collect`; relaunching resets it.
-- `enhanced:true`: whole tree + text drawn in images (`ocr_only`). Slower; only when asked for everything.
+- `enhanced:true`: whole tree + text drawn in images (`ocr_only`). Slower; only when asked.
 - **Thin tree?** When `channel.recommended` is `ocr` (or `sparse_hint`/`viewport_warning` appears), read with `screen_text`: text plus tap points.
 - `max_elements` (default 2000, cap 4000): on `truncated:true` narrow with `filter`/`visible_only`, don't raise it.
 
 ## Scrolling
 
 - **Long lists/feeds: `collect{pages:N}`** (≤8) reads, pages, reads… in ONE call (~1.5s a screen), returning only new text; call again to continue. It falls back to OCR when the tree is thin, slow or unresponsive. `page` moves ⅔ of a screen, no momentum. Don't read with `swipe`.
-- `page`/`scroll` report `moved`. **`moved:false` (`at_end:true`) means stop** — nothing more that way. (A loading page also looks unmoved: read once more if more is expected.) `keyboard_closed:true`: only the keyboard closed; page again.
+- `page`/`scroll` report `moved`. **`moved:false` (`at_end:true`) means stop** (a loading page also looks unmoved: read once more if more is expected). `keyboard_closed:true`: only the keyboard closed; page again.
 - `position` says where you are; trust it only with `confidence` `estimated`/`exact`.
 
 ## Apps
 
-- `resolve_app` looks offline first (`opened_here` = launched on this device before — use it directly; then a built-in catalog), else the App Store. Only `opened_here` says anything about *this* device.
-- **`launch_app` is the real install test**: success = installed, error = not. Newer iOS refuses `list_apps` enumeration; it then returns only apps opened via iCTRL before (`source:"opened_history"`). Never report "not installed" from a lookup or an empty list — if unsure, check Spotlight.
+- `resolve_app` looks offline first (`opened_here` = launched on this device before — use it directly; then a built-in catalog), else the App Store. Only `opened_here` is about *this* device.
+- **`launch_app` is the real install test**: success = installed, error = not. Newer iOS refuses `list_apps`; it then lists only apps opened via iCTRL (`source:"opened_history"`). Never report "not installed" from a lookup or an empty list.
 - `open_url{url}` opens any scheme / deep link / universal link — end with the caller's own scheme, if any, to hand control back.
 - **No target app**: reads and actions apply to what is on screen. Apps jump (login, payment, ads): after a surprise, read first.
 - Coordinate actions and `type` return `page_check`; **`same_page:false`** = the screen had changed, before the action, since you last saw it: read, check what you hit, fix.
@@ -135,6 +135,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 - `tap`/`swipe`/`drag`, `page_source` frames and OCR boxes are all **points**.
 - `drag{points:[{x,y},…],duration?}` (capability `drag_path`): one finger through 2–64 points, no lift at corners. `duration` 0.1–10s (default 1), split equally; keep each segment ≥ one frame (~17ms). A repeated point holds. Not with endpoints/refs.
 - Screenshots are pixels: `point = pixel / scale`, using the **`scale` from that screenshot response** (default 2), not `device_info.screen_scale` (the panel's 3).
+- **Split view** (`split_screen`): coordinates and frames stay whole-screen points; `device_info.app_frames` has each app's window. Pass `bundle_id` to find/read/tap one side; a tap landing outside that app's window is refused.
 
 ## Diagnostics
 

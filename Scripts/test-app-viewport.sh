@@ -1,0 +1,31 @@
+#!/bin/sh
+# Split-view coordinate mapping: pure Swift checks, no signing or iPhone needed.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ictrl-viewport-tests.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+swiftc -module-cache-path "$tmp/module-cache" \
+    "$root/iCTRLUITests/AppViewport.swift" \
+    "$root/Tests/AppViewport/main.swift" \
+    -o "$tmp/app-viewport-tests"
+"$tmp/app-viewport-tests"
+
+# The call sites live in XCTest / Objective-C code this script can't compile;
+# a merge that drops one still builds, so check they are there.
+wired() {
+    grep -qF -- "$2" "$root/$1" || { echo "❌ not wired: $1 lacks $2" >&2; exit 1; }
+}
+wired iCTRLUITests/ForegroundApp.m 'ICTRLApplyViewportToRoot(root, bundleId);'
+wired iCTRLUITests/ForegroundApp.m 'ICTRLApplyCachedViewport(snap, [self bundleIDOfElement:element]);'
+wired iCTRLUITests/ForegroundApp.m 'ICTRLApplyCachedViewport(snap, bundleId);'
+wired iCTRLUITests/ActionHandler.swift 'ForegroundApp.setViewportResolver {'
+wired iCTRLUITests/ActionHandler.swift 'ForegroundApp.setScreenSize(frame.size)'
+wired iCTRLUITests/ActionHandler.swift 'if let err = splitRefusal(bid, at: CGPoint(x: cx, y: cy), method: "tap") { return (nil, err) }'
+wired iCTRLUITests/ActionHandler.swift 'if let err = splitRefusal(refBid, at: CGPoint(x: cx, y: cy), method: "tap") { return (nil, err) }'
+wired iCTRLUITests/ActionHandler.swift 'if let bid = cmd.bundleId, let err = splitRefusal(bid, at: CGPoint(x: x, y: y), method: "tap")'
+wired iCTRLUITests/ActionHandler.swift 'let hit = elementUnder(x: x, y: y, bundleId: cmd.bundleId)'
+wired iCTRLUITests/ActionHandler.swift 'return Self.hit(in: body, x: x, y: y, area: area)'
+wired iCTRLUITests/ActionHandler.swift 'viewport: visibleArea(of: bundleId),'
+wired iCTRLUITests/ActionHandler.swift 'result["app_frames"] = .array(layout.frames)'
+wired iCTRLKit/RPCMethod.swift '"split_screen",'
+echo "AppViewport: call sites wired"

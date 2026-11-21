@@ -605,6 +605,7 @@ Run the validation/timing tests on a Mac with the Swift toolchain:
 
 ```sh
 ./Scripts/test-continuous-drag.sh
+./Scripts/test-app-viewport.sh     # split-view coordinate mapping
 ```
 
 Notable behaviour:
@@ -620,6 +621,17 @@ Notable behaviour:
   read-only methods act on the current foreground to avoid activation stalls.
 - **`config{stop_server:true}`** — shut the service down remotely; paired keys
   persist, so relaunching needs no re-pairing.
+- **Split view** (iPhone Duo, iPad; capability `split_screen`) — an app shown in
+  one pane can report its tree in its own coordinates: an iPhone-only app drawn
+  scaled in the right pane still says its root is `{{0, 0}, {375, 667}}`. The
+  runner finds that app's window (from SpringBoard's tree, else from a
+  screenshot), rewrites every frame it reads into whole-screen points, and
+  checks each touch against the window: a ref or `bundle_id` tap that would land
+  outside it — in the other app — is refused, as is any ref tap while the
+  window can't be located. `device_info.app_frames` lists each app in front
+  with its window and mapping; `point_width`/`point_height` stay the whole
+  screen. `swipe`, `page` and `scroll` still aim at the screen centre, so in
+  split view swipe by coordinates inside the target pane.
 
 `GET /`, `GET /remote` (browser control page), `GET /stream` (live H.264),
 `GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.

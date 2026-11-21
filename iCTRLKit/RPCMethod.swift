@@ -40,7 +40,7 @@ struct RPCMethodRegistry {
             name: "device_info",
             description: "Get device name, model, OS version, the coordinate space (point size for tap/swipe, pixel size for screenshots, scale), AND the server's identity: server_version, protocol_version, and a capabilities array — so ONE device_info call gives you both the device and what this server supports (no separate /schema fetch for feature detection). CALL THIS FIRST before any coordinate-based action.",
             params: [],
-            returns: "Object with point_width/point_height (tap space), pixel_width/pixel_height (screenshot space), scale, a 'hint' string, plus server_version (semver), protocol_version (int), capabilities (array of feature tags, e.g. envelope_v1, stream_ticket, find_element_ref, clear_text, page, stop_server), skill_version + skill_update_hint (if the device's skill_version is newer than your SKILL.md frontmatter, update before anything else — the hint has the commands), and a 'system' object of live health: thermal_state, low_power_mode, total_memory_mb, processor_count, process_memory_mb, process_cpu_percent, system_free_memory_mb?, disk_total_mb, disk_free_mb, disk_available_now_mb, disk_used_percent, battery_percent?, battery_state?. Keys the sandbox refuses are absent rather than zero. NOTE: process_cpu_percent is THIS runner's usage (can exceed 100% across cores), not system-wide — iOS does not expose global CPU. disk_free_mb matches what Settings shows (counts purgeable space); disk_available_now_mb is the stricter figure."
+            returns: "Object with point_width/point_height (tap space), pixel_width/pixel_height (screenshot space), scale, a 'hint' string, plus server_version (semver), protocol_version (int), capabilities (array of feature tags, e.g. envelope_v1, stream_ticket, find_element_ref, clear_text, page, stop_server), skill_version + skill_update_hint (if the device's skill_version is newer than your SKILL.md frontmatter, update before anything else — the hint has the commands), and a 'system' object of live health: thermal_state, low_power_mode, total_memory_mb, processor_count, process_memory_mb, process_cpu_percent, system_free_memory_mb?, disk_total_mb, disk_free_mb, disk_available_now_mb, disk_used_percent, battery_percent?, battery_state?. Keys the sandbox refuses are absent rather than zero. NOTE: process_cpu_percent is THIS runner's usage (can exceed 100% across cores), not system-wide — iOS does not expose global CPU. disk_free_mb matches what Settings shows (counts purgeable space); disk_available_now_mb is the stricter figure. Split view: split_screen (bool) and app_frames [{bundle_id, frame{x,y,width,height} in screen points, coordinate_mapping full_screen|screen_space|mapped|unresolved, app_width/app_height, scale_x/scale_y, source, reason}]; point_width/point_height stay the whole screen."
         ),
         RPCMethodDef(
             name: "page_source",
@@ -102,8 +102,9 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "x", type: "number", required: false, description: "X in points (0..point_width) — required if no ref"),
                 RPCParamDef(name: "y", type: "number", required: false, description: "Y in points (0..point_height) — required if no ref"),
                 RPCParamDef(name: "fast", type: "boolean", required: false, description: "Use fast mode (bypasses quiescence waiting)"),
+                RPCParamDef(name: "bundle_id", type: "string", required: false, description: "Split view: the app the x,y tap is meant for. A point outside its window (device_info.app_frames) is refused instead of landing in the other app; the hit check reads this app's tree."),
             ],
-            returns: "{message, screen:{coordinate_space, point_width, point_height, scale}}"
+            returns: "{message, screen:{coordinate_space, point_width, point_height, scale}}. Split view: refused (-32602, nothing tapped) when the point is outside the target app's window or its window can't be located"
         ),
         RPCMethodDef(
             name: "double_tap",
@@ -377,7 +378,7 @@ struct RPCMethodRegistry {
     /// release that added the encrypted auth channel plus the docs/Skill,
     /// clear-text, page-source, and reliability improvements. Single source of
     /// truth for /schema AND device_info.
-    static let serverVersion = "1.98.17"
+    static let serverVersion = "1.98.18"
 
     /// When this binary was built, as "YYYY-MM-DD HH:MM".
     ///
@@ -421,6 +422,7 @@ struct RPCMethodRegistry {
         "cli_binary",          // GET /skill/clients/cli — static aarch64-musl client
         "nearby_discovery",    // Bonjour over peer-to-peer Wi-Fi (AWDL) on port+1, when turned on
         "drag_path",           // drag{points:[{x,y},...]} — one finger through waypoints, no lift at corners
+        "split_screen",        // split view: frames mapped to screen points, app_frames, tap{bundle_id}
     ]
 
     static func generateSchemaDocument() -> [String: Any] {
