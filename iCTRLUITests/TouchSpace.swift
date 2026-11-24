@@ -88,61 +88,94 @@ enum TouchSpace {
 /// The touch-space setting and what was detected, shared by every place that
 /// injects touches.
 final class TouchInjection {
-    /// auto: turn points the way the screen capture shows the panel is turned.
-    /// screen: never turn (the behaviour before this existed).
-    /// cw / ccw / half: always turn that way — to test on a device without a
-    /// rebuild when auto guesses wrong.
+    /// auto: records carry SpringBoard's interface orientation, as XCTest's
+    ///   own taps do, and testmanagerd turns the points; points stay upright.
+    /// screen: plain portrait records, points as given (the old behaviour).
+    /// cw / ccw / half: plain records, points turned by hand that way — to
+    ///   test on a device without a rebuild.
     enum Mode: String { case auto, screen, cw, ccw, half }
 
     static let defaultsKey = "ictrl.touchSpace"
     static var mode: Mode = Mode(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .auto {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: defaultsKey); detectedAt = -1 }
     }
+    /// Extra per-axis factors on the injected point, for experiments
+    /// (config touch_scale_x / touch_scale_y). Not persisted.
+    static var scaleX: Double = 1
+    static var scaleY: Double = 1
 
     /// Upright screen size in points, set once it is known.
     static var screen: CGSize = .zero
-    /// Last detection, and when (monotonic seconds). -1 = never.
+    /// What the last capture showed (diagnostics only), and when. -1 = never.
     static var detected: TouchRotation = .none
     static var detectedAt: TimeInterval = -1
     static var detail = "not detected yet"
-    /// Re-detects (takes a screen capture); installed by ActionHandler. Only
-    /// called on the main thread.
+    /// Re-reads the screen geometry (takes a capture); installed by
+    /// ActionHandler. Only called on the main thread.
     static var detector: (() -> (TouchRotation, String)?)?
+    /// SpringBoard's interface orientation (UIInterfaceOrientation raw value,
+    /// 0 unknown) for orientation-aware records; installed by ActionHandler.
+    static var orientationProvider: (() -> Int)?
+    static var orientation = 0
 
     static let ttl: TimeInterval = 10
 
     static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    /// The rotation in force, re-detected when stale (main thread only; off
-    /// it the last answer stands).
+    /// Refreshes the diagnostics and the orientation when stale (main thread
+    /// only; off it the last values stand).
+    static func refresh() {
+        guard now() - detectedAt > ttl || detectedAt < 0, Thread.isMainThread else { return }
+        detectedAt = now()
+        if let o = orientationProvider?() { orientation = o }
+        if let d = detector, let (r, info) = d() {
+            detected = r
+            detail = info
+        }
+    }
+
+    /// The hand-made turn in force: only the forcing modes turn by hand.
     static func rotation() -> TouchRotation {
         switch mode {
-        case .screen: return .none
         case .cw: return .cw
         case .ccw: return .ccw
         case .half: return .half
-        case .auto: break
+        case .auto, .screen: return .none
         }
-        if now() - detectedAt > ttl || detectedAt < 0, Thread.isMainThread, let d = detector, let (r, info) = d() {
-            detected = r
-            detail = info
-            detectedAt = now()
-        }
-        return detected
+    }
+
+    /// The interface orientation records should carry, or 0 for a plain one.
+    static func recordOrientation() -> Int {
+        guard mode == .auto else { return 0 }
+        refresh()
+        return orientation
     }
 
     /// An upright screen point as the point to inject.
     static func point(_ p: CGPoint) -> CGPoint {
+        var n = p
         let r = rotation()
-        guard r != .none, screen.width > 0 else { return p }
-        return TouchSpace.toNative(p, rotation: r, screen: screen)
+        if r != .none, screen.width > 0 { n = TouchSpace.toNative(p, rotation: r, screen: screen) }
+        if scaleX != 1 || scaleY != 1 { n = CGPoint(x: n.x * CGFloat(scaleX), y: n.y * CGFloat(scaleY)) }
+        return n
     }
 
-    /// One line for the log: where a gesture was aimed and where it was sent.
+    static var spaceName: String {
+        var s: String
+        switch mode {
+        case .auto: s = orientation > 0 ? "orientation-\(orientation)" : "screen"
+        case .screen: s = "screen"
+        default: s = "turned-" + mode.rawValue
+        }
+        if scaleX != 1 || scaleY != 1 { s += String(format: " scaled %.2gx%.2g", scaleX, scaleY) }
+        return s
+    }
+
+    /// One line for the log: where a gesture was aimed and what was sent.
     static func describe(_ p: CGPoint, _ what: String) -> String {
+        refresh()
         let n = point(p)
-        let r = rotation()
         return "👆 \(what) (\(Int(p.x)),\(Int(p.y))) screen → injected (\(Int(n.x)),\(Int(n.y))) "
-            + "[\(r == .none ? "screen" : "panel-" + r.rawValue), mode \(mode.rawValue), \(detail)]"
+            + "[\(spaceName), mode \(mode.rawValue), \(detail)]"
     }
 }

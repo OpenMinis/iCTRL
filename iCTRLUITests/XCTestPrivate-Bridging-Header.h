@@ -26,6 +26,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)synthesizeWithError:(NSError * _Nullable * _Nullable)error;
 @end
 
+// XCTest's own taps build records this way, with the target app's interface
+// orientation, so testmanagerd can turn the points into the panel's grid. A
+// record made with -initWithName: alone is read as portrait.
+@interface XCSynthesizedEventRecord (ICTRLOrientation)
+- (instancetype)initWithName:(NSString *)name interfaceOrientation:(NSInteger)orientation;
+@end
+
 @interface XCPointerEventPath : NSObject
 - (instancetype)initForTouchAtPoint:(CGPoint)point offset:(NSTimeInterval)offset;
 - (void)pressDownAtOffset:(NSTimeInterval)offset;

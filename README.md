@@ -639,11 +639,14 @@ Notable behaviour:
   split view swipe by coordinates inside the target pane.
 - **Turned panels** — an iPhone Duo's inner display is landscape underneath:
   screen captures come back in that native grid with a flag to turn them
-  upright. The runner reads captures upright, works out from the pixels how the
-  panel is turned, and turns every injected touch the same way
-  (`device_info.touch_space`, and `touch` in tap replies, show both points).
-  `config{touch_space:"screen"}` turns that off; `cw`/`ccw`/`half` force a turn
-  for testing.
+  upright, and the runner reads them upright. Touches are sent as XCTest's own
+  taps send them: each event record carries SpringBoard's interface
+  orientation, so the system turns the upright points into the panel's grid.
+  `device_info.touch_space` shows the mode, orientation and screen geometry,
+  and tap replies carry `touch` (aimed and injected points).
+  `config{touch_space:"screen"}` sends plain portrait records (the old way);
+  `cw`/`ccw`/`half` turn points by hand and `touch_scale_x`/`touch_scale_y`
+  scale them, for testing on a device without a rebuild.
 
 `GET /`, `GET /remote` (browser control page), `GET /stream` (live H.264),
 `GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.

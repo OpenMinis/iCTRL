@@ -1,5 +1,19 @@
 import XCTest
 
+extension XCSynthesizedEventRecord {
+    /// A touch record as XCTest's own taps make one: carrying SpringBoard's
+    /// interface orientation, so testmanagerd turns upright points into the
+    /// panel's grid (iPhone Duo inner display). Plain when there is none to
+    /// carry or the touch space is forced (see TouchInjection).
+    static func touches(_ name: String) -> XCSynthesizedEventRecord {
+        let o = TouchInjection.recordOrientation()
+        if o > 0, XCSynthesizedEventRecord.instancesRespond(to: NSSelectorFromString("initWithName:interfaceOrientation:")) {
+            return XCSynthesizedEventRecord(name: name, interfaceOrientation: o)
+        }
+        return XCSynthesizedEventRecord(name: name)
+    }
+}
+
 class FastActionHandler {
     /// Where the last tap/press landed, for the settle check to watch that
     /// spot as well as the whole screen. Cleared per call by the dispatcher.
@@ -19,7 +33,7 @@ class FastActionHandler {
     /// to keep pointing at the field.
     func tapSequence(_ points: [CGPoint], gap: TimeInterval = 0.1) -> Bool {
         guard !points.isEmpty else { return true }
-        let record = XCSynthesizedEventRecord(name: "Key Taps")
+        let record = XCSynthesizedEventRecord.touches("Key Taps")
         for (i, p) in points.enumerated() {
             let t = Double(i) * gap
             let path = XCPointerEventPath(forTouchAt: TouchInjection.point(p), offset: t)
@@ -33,7 +47,7 @@ class FastActionHandler {
     func fastTap(x: Double, y: Double) -> ([String: JSONValue]?, JSONRPCError?) {
         lastTouchPoint = CGPoint(x: x, y: y)
         lastTap = (CGPoint(x: x, y: y), Date())
-        let eventRecord = XCSynthesizedEventRecord(name: "Fast Tap")
+        let eventRecord = XCSynthesizedEventRecord.touches("Fast Tap")
         let point = CGPoint(x: x, y: y)
         // Upright screen point in, the panel's own grid out (see TouchSpace).
         iCTRLUITests.logBuffer.append(TouchInjection.describe(point, "tap"))
@@ -48,7 +62,7 @@ class FastActionHandler {
             return (["message": .string("Fast tapped at (\(x), \(y))"),
                      "touch": .object(["x": .double(x), "y": .double(y),
                                        "injected_x": .double(Double(n.x)), "injected_y": .double(Double(n.y)),
-                                       "space": .string(n == point ? "screen" : "panel-" + TouchInjection.rotation().rawValue)])], nil)
+                                       "space": .string(TouchInjection.spaceName)])], nil)
         } catch {
             return (nil, .serverError("Fast tap failed: \(error.localizedDescription)"))
         }
@@ -74,7 +88,7 @@ class FastActionHandler {
     /// it as a single tap (the video paused instead of liking).
     func fastDoubleTap(x: Double, y: Double) -> ([String: JSONValue]?, JSONRPCError?) {
         lastTouchPoint = CGPoint(x: x, y: y)
-        let eventRecord = XCSynthesizedEventRecord(name: "Fast Double Tap")
+        let eventRecord = XCSynthesizedEventRecord.touches("Fast Double Tap")
         let point = CGPoint(x: x, y: y)
         iCTRLUITests.logBuffer.append(TouchInjection.describe(point, "double tap"))
         let eventPath = XCPointerEventPath(forTouchAt: TouchInjection.point(point), offset: 0.0)
@@ -97,7 +111,7 @@ class FastActionHandler {
     /// quiescence wait that XCUICoordinate.press(forDuration:) does.
     func fastLongPress(x: Double, y: Double, duration: Double) -> ([String: JSONValue]?, JSONRPCError?) {
         lastTouchPoint = CGPoint(x: x, y: y)
-        let eventRecord = XCSynthesizedEventRecord(name: "Fast Long Press")
+        let eventRecord = XCSynthesizedEventRecord.touches("Fast Long Press")
         iCTRLUITests.logBuffer.append(TouchInjection.describe(CGPoint(x: x, y: y), "long press"))
         let point = TouchInjection.point(CGPoint(x: x, y: y))
         let eventPath = XCPointerEventPath(forTouchAt: point, offset: 0.0)
@@ -128,7 +142,7 @@ class FastActionHandler {
     /// stops where the drag ended — no momentum, whatever the drag speed.
     func fastSwipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double = 0.3,
                    hold: Double = 0.05) -> ([String: JSONValue]?, JSONRPCError?) {
-        let eventRecord = XCSynthesizedEventRecord(name: "Fast Swipe")
+        let eventRecord = XCSynthesizedEventRecord.touches("Fast Swipe")
         let startPoint = CGPoint(x: fromX, y: fromY)
         let endPoint = CGPoint(x: toX, y: toY)
         iCTRLUITests.logBuffer.append(TouchInjection.describe(startPoint, "swipe from")

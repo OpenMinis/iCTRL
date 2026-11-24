@@ -1,6 +1,15 @@
 import CoreGraphics
 import Foundation
 
+/// A coordinate as an Int for text and keys, without trapping: accessibility
+/// frames can be infinite or null (an origin of ±8.98e307 or NaN), and
+/// `Int(_:)` traps on anything outside Int's range. Those become 0.
+@inline(__always)
+func clampedInt<T: BinaryFloatingPoint>(_ v: T) -> Int {
+    guard v.isFinite, abs(v) < 1e12 else { return 0 }
+    return Int(v)
+}
+
 /// Where an app is drawn on screen, and how its own coordinates map there.
 ///
 /// Full screen, an app's accessibility frames are screen points, which is what
@@ -237,7 +246,7 @@ enum AppViewportResolver {
     }
 
     static func describe(_ r: CGRect) -> String {
-        "\(Int(r.minX.rounded())),\(Int(r.minY.rounded())) \(Int(r.width.rounded()))x\(Int(r.height.rounded()))"
+        "\(clampedInt(r.minX.rounded())),\(clampedInt(r.minY.rounded())) \(clampedInt(r.width.rounded()))x\(clampedInt(r.height.rounded()))"
     }
 
     // MARK: - Content check

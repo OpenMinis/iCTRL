@@ -164,6 +164,7 @@ class ActionHandler {
             return self.resolvePlacement(bundleId: bid, root: root, label: label).dictionary
         }
         TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }
+        TouchInjection.orientationProvider = { [weak self] in self?.springboardInterfaceOrientation() ?? 0 }
     }
 
     /// The app actually in front, or nil if it can't be told.
@@ -323,7 +324,7 @@ class ActionHandler {
         // exists to prevent. Better to re-read next call than to lock in a lie.
         guard !Self.isCompatibilityModeSize(frame) else {
             iCTRLUITests.logBuffer.append(
-                "⚠️ screen size read as \(Int(frame.width))x\(Int(frame.height)) "
+                "⚠️ screen size read as \(clampedInt(frame.width))x\(clampedInt(frame.height)) "
                 + "(iOS compatibility-mode default) — not caching; retrying on next call")
             return frame
         }
@@ -575,8 +576,13 @@ class ActionHandler {
         var image: UIImage?
         _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
         guard let img = image, let raw = img.cgImage else { return nil }
-        var info = "capture \(Int(img.size.width))x\(Int(img.size.height))pt, raw \(raw.width)x\(raw.height), "
-            + "orientation \(img.imageOrientation.rawValue)"
+        let ui = UIScreen.main
+        let sb = pointSize
+        var info = "SpringBoard frame \(AppViewportResolver.describe(sb)), UIScreen bounds \(AppViewportResolver.describe(ui.bounds)) "
+            + "native \(AppViewportResolver.describe(ui.nativeBounds)) scale \(ui.scale)/\(ui.nativeScale), "
+            + "device orientation \(XCUIDevice.shared.orientation.rawValue), SpringBoard interface orientation \(TouchInjection.orientation), "
+            + "capture \(Int(img.size.width))x\(Int(img.size.height))pt@\(Int(img.scale)), raw \(raw.width)x\(raw.height), "
+            + "image orientation \(img.imageOrientation.rawValue)"
         guard img.imageOrientation != .up else {
             iCTRLUITests.logBuffer.append("👆 touch space: screen (\(info))")
             return (.none, info)
@@ -604,6 +610,16 @@ class ActionHandler {
         info += String(format: ", panel turned %@ (diff %.1f)", d.rotation.rawValue, d.difference)
         iCTRLUITests.logBuffer.append("👆 touch space: \(info)")
         return (d.rotation, info)
+    }
+
+    /// SpringBoard's interface orientation as XCTest reports it
+    /// (UIInterfaceOrientation raw value), 0 when it can't be read.
+    private func springboardInterfaceOrientation() -> Int {
+        var v = 0
+        _ = ObjCException.catching {
+            if let n = self.app.value(forKey: "interfaceOrientation") as? NSNumber { v = n.intValue }
+        }
+        return v
     }
 
     /// The screen as one luma byte per point.
@@ -1203,7 +1219,7 @@ class ActionHandler {
     private func offAlertButtons(x: Double, y: Double) -> JSONRPCError? {
         let buttons = alertButtons()
         guard !buttons.isEmpty, !buttons.contains(where: { $0.frame.contains(CGPoint(x: x, y: y)) }) else { return nil }
-        let list = buttons.map { "'\($0.label)' at (\(Int($0.frame.midX)),\(Int($0.frame.midY)))" }
+        let list = buttons.map { "'\($0.label)' at (\(clampedInt($0.frame.midX)),\(clampedInt($0.frame.midY)))" }
             .joined(separator: ", ")
         return JSONRPCError(code: -32602, message:
             "A system alert is up and (\(Int(x)),\(Int(y))) is on none of its buttons — not tapped, so a " +
@@ -1710,12 +1726,12 @@ class ActionHandler {
             "coordinate_space": .string("points"),
             "hint": .string(
                 "All tap/swipe/drag/long_press coordinates are in POINTS, range " +
-                "x∈[0,\(Int(frame.width))] y∈[0,\(Int(frame.height))]. " +
+                "x∈[0,\(clampedInt(frame.width))] y∈[0,\(clampedInt(frame.height))]. " +
                 "screen_scale (\(s)) is the PANEL's ratio — do NOT divide screenshot pixels by it. " +
                 "A screenshot defaults to scale 2 (\(Int(frame.width * 2))×\(Int(frame.height * 2)) px), " +
                 "so dividing by \(s) would put a tap far off target. Always read `scale` from the " +
                 "screenshot response itself and use point = pixel / that scale. " +
-                "Bottom tab bars sit above the home-indicator safe area (~y \(Int(frame.height) - 60)–\(Int(frame.height) - 20))."
+                "Bottom tab bars sit above the home-indicator safe area (~y \(clampedInt(frame.height) - 60)–\(clampedInt(frame.height) - 20))."
             ),
             // Live device health. This is the call /remote polls for its status
             // overlay, and the documented home for these metrics — they were
@@ -1725,10 +1741,11 @@ class ActionHandler {
         ]
         // Split view: each app in front and where it is drawn. The fields
         // above stay the whole screen — the space taps and screenshots use.
-        let turn = TouchInjection.rotation()
+        TouchInjection.refresh()
         result["touch_space"] = .object(["mode": .string(TouchInjection.mode.rawValue),
-                                         "injected_as": .string(turn == .none ? "screen" : "panel-" + turn.rawValue),
-                                         "detail": .string(TouchInjection.detail)])
+                                         "injected_as": .string(TouchInjection.spaceName),
+                                         "springboard_interface_orientation": .int(TouchInjection.orientation),
+                                         "geometry": .string(TouchInjection.detail)])
         result["split_screen"] = .bool(layout.split)
         result["app_frames"] = .array(layout.frames)
         if layout.split {
@@ -1825,7 +1842,7 @@ class ActionHandler {
             "height": .double(frame.height),
             "hint": .string(
                 "This image is \(Int(targetPixelW))×\(Int(targetPixelH)) PIXELS at scale \(targetScale). " +
-                "tap/swipe coordinates are in POINTS (\(Int(frame.width))×\(Int(frame.height))). " +
+                "tap/swipe coordinates are in POINTS (\(clampedInt(frame.width))×\(clampedInt(frame.height))). " +
                 "Convert a pixel location (px,py) in THIS image to a tap point with: " +
                 "x = px / \(targetScale), y = py / \(targetScale)."
             ),
@@ -1907,7 +1924,7 @@ class ActionHandler {
         let s = pointSize
         let onScreen = f.width > 0 && f.height > 0 && f.midX >= 0 && f.midX <= s.width
             && f.midY >= 0 && f.midY <= s.height
-        let at = "(\(Int(f.midX)),\(Int(f.midY)))"
+        let at = "(\(clampedInt(f.midX)),\(clampedInt(f.midY)))"
         guard onScreen else {
             return "it is off-screen at \(at). Scroll it into view (scroll_to_element), then retry."
         }
@@ -2008,7 +2025,7 @@ class ActionHandler {
             if let b = buttons.first(where: { $0.label == want }) ?? buttons.first(where: { $0.label.contains(want) }) {
                 let r = fastHandler.fastTap(x: b.frame.midX, y: b.frame.midY)
                 if r.1 != nil { return r }
-                return (["message": .string("Tapped ref \(refId) ('\(b.label)') at (\(Int(b.frame.midX)),\(Int(b.frame.midY)))")], nil)
+                return (["message": .string("Tapped ref \(refId) ('\(b.label)') at (\(clampedInt(b.frame.midX)),\(clampedInt(b.frame.midY)))")], nil)
             }
         }
         // A ref re-found in ONE capped walk, tapped at its frame. The live
@@ -2193,7 +2210,7 @@ class ActionHandler {
                 if let err = splitRefusal(refBid, at: CGPoint(x: f.midX, y: f.midY), method: "long_press") { return (nil, err) }
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
                     .withOffset(CGVector(dx: f.midX, dy: f.midY)).press(forDuration: duration)
-                return (["message": .string("Long pressed ref \(refId) ('\(label)') for \(duration)s at (\(Int(f.midX)),\(Int(f.midY)))")], nil)
+                return (["message": .string("Long pressed ref \(refId) ('\(label)') for \(duration)s at (\(clampedInt(f.midX)),\(clampedInt(f.midY)))")], nil)
             }
             // Native: a synthesized hold is not recognised as a long press (see
             // the coordinate path below).
@@ -4482,9 +4499,9 @@ class ActionHandler {
             guard onScreen else { continue }
             // Skip a window that's the same size as the app root (already covered).
             if let appSnap = appSnap,
-               Int(f.width) == Int(appSnap.frame.width),
-               Int(f.height) == Int(appSnap.frame.height),
-               Int(f.minY) == Int(appSnap.frame.minY) {
+               clampedInt(f.width) == clampedInt(appSnap.frame.width),
+               clampedInt(f.height) == clampedInt(appSnap.frame.height),
+               clampedInt(f.minY) == clampedInt(appSnap.frame.minY) {
                 continue
             }
             if let ws = ForegroundApp.safeSnapshot(ofElement: win) as? XCUIElementSnapshot {
@@ -5200,8 +5217,8 @@ class ActionHandler {
             case .screenSpace, .mapped:
                 guard let r = pl.pane else { break }
                 guard r.insetBy(dx: -1, dy: -1).contains(CGPoint(x: x, y: y)) else {
-                    hitSkipNote = "Split view: (\(Int(x)),\(Int(y))) is outside \(bid)'s window (x \(Int(r.minX))–\(Int(r.maxX)), " +
-                        "y \(Int(r.minY))–\(Int(r.maxY))), so the tap went to the app drawn there. Pass bundle_id to name the side you mean."
+                    hitSkipNote = "Split view: (\(Int(x)),\(Int(y))) is outside \(bid)'s window (x \(clampedInt(r.minX))–\(clampedInt(r.maxX)), " +
+                        "y \(clampedInt(r.minY))–\(clampedInt(r.maxY))), so the tap went to the app drawn there. Pass bundle_id to name the side you mean."
                     return nil
                 }
                 area = r
@@ -5511,7 +5528,7 @@ class ActionHandler {
             result["close_candidates"] = .array(b.close.map {
                 .object(["label": .string($0.text), "x": .double($0.frame.midX.rounded()), "y": .double($0.frame.midY.rounded())])
             })
-            advice.append("Ways out on screen: " + b.close.map { "'\($0.text)' at (\(Int($0.frame.midX)),\(Int($0.frame.midY)))" }
+            advice.append("Ways out on screen: " + b.close.map { "'\($0.text)' at (\(clampedInt($0.frame.midX)),\(clampedInt($0.frame.midY)))" }
                 .joined(separator: ", ") + ".")
         }
         guard !advice.isEmpty else { return }
@@ -6593,7 +6610,7 @@ class ActionHandler {
         // allowed to repeat (their frames overlap by nature) but leaf identity is
         // keyed on type+frame+label.
         let f = s.frame
-        let key = "\(s.elementType.rawValue)|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))|\(s.label)"
+        let key = "\(s.elementType.rawValue)|\(clampedInt(f.minX)),\(clampedInt(f.minY)),\(clampedInt(f.width)),\(clampedInt(f.height))|\(s.label)"
         let isDup = seenFrames.contains(key)
 
         // Mirror the bounded path's viewport culling so visible_only behaves the
@@ -6657,7 +6674,7 @@ class ActionHandler {
         if let v = s.value as? String, !v.isEmpty { parts.append("value: '\(v)'") }
         if !s.identifier.isEmpty { parts.append("id: '\(s.identifier)'") }
         let f = s.frame
-        parts.append("{{\(Int(f.minX)), \(Int(f.minY))}, {\(Int(f.width)), \(Int(f.height))}}")
+        parts.append("{{\(clampedInt(f.minX)), \(clampedInt(f.minY))}, {\(clampedInt(f.width)), \(clampedInt(f.height))}}")
         return parts.joined(separator: ", ")
     }
 
@@ -6850,7 +6867,7 @@ class ActionHandler {
                     guard hit.container != nil else {
                         return (nil, JSONRPCError(
                             code: -32602,
-                            message: "'\(hit.label)' exists off to the side at (\(Int(hit.frame.midX)),\(Int(hit.frame.midY))) " +
+                            message: "'\(hit.label)' exists off to the side at (\(clampedInt(hit.frame.midX)),\(clampedInt(hit.frame.midY))) " +
                                 "but not inside a scroll view, so dragging sideways could trigger a row's swipe action " +
                                 "instead. It is on another page/tab — navigate there directly (page_source shows the controls).",
                             data: ["x": .double(hit.frame.midX), "y": .double(hit.frame.midY)]))
@@ -6872,7 +6889,7 @@ class ActionHandler {
                 if aimedStalls >= 2 {
                     return (nil, JSONRPCError(
                         code: -32602,
-                        message: "'\(hit.label)' exists at (\(Int(hit.frame.midX)),\(Int(hit.frame.midY))) but dragging " +
+                        message: "'\(hit.label)' exists at (\(clampedInt(hit.frame.midX)),\(clampedInt(hit.frame.midY))) but dragging " +
                             "toward it does not move the view — it belongs to a part of the UI that scrolling here " +
                             "can't reach (another page, tab, month or collapsed section). Navigate there directly " +
                             "instead; page_source shows the controls for it.",
@@ -6918,10 +6935,10 @@ class ActionHandler {
             message = "Stopped after \(steps) scrolls (\(String(format: "%.1f", nowMonotonic - started))s) to stay inside " +
                 "the call time limit; \(what) not seen yet\(seenEnd). Call scroll_to_element again — it continues " +
                 "from where the view is now" +
-                (lastHit.map { ". It is in the tree at (\(Int($0.frame.midX)),\(Int($0.frame.midY))), so it is reachable" } ?? "") + "."
+                (lastHit.map { ". It is in the tree at (\(clampedInt($0.frame.midX)),\(clampedInt($0.frame.midY))), so it is reachable" } ?? "") + "."
         } else if let hit = lastHit {
             message = "'\(hit.label)' is in the view but still \(hit.visibility) at " +
-                "(\(Int(hit.frame.midX)),\(Int(hit.frame.midY))) after \(steps) scrolls toward it. " +
+                "(\(clampedInt(hit.frame.midX)),\(clampedInt(hit.frame.midY))) after \(steps) scrolls toward it. " +
                 "Raise distance, or call page_source to see what is in the way."
         } else if endedDirections.count >= 2 {
             // Both ends seen: this is a statement about the view, not a search
@@ -8062,7 +8079,7 @@ class ActionHandler {
                 tapTargetFrame = f
                 let r = fastHandler.fastTap(x: f.midX, y: f.midY)
                 if r.1 != nil { return r }
-                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(Int(f.midX)),\(Int(f.midY))) from the tree snapshot"),
+                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(clampedInt(f.midX)),\(clampedInt(f.midY))) from the tree snapshot"),
                          "hint": .string(coordsOnlyNote ?? slowTreeNote(cmd.bundleId ?? resolveForegroundBundleId()))], nil)
             }
             return (nil, JSONRPCError(
@@ -8115,7 +8132,7 @@ class ActionHandler {
         tail.append("frame=\(Int((nowMonotonic - ts) * 1000))ms")
         if let sf = lastLocateSnapFrame {
             let stable = abs(sf.midX - f.midX) <= 2 && abs(sf.midY - f.midY) <= 2
-            tail.append(stable ? "stable" : "drift(\(Int(sf.midX)),\(Int(sf.midY))→\(Int(f.midX)),\(Int(f.midY)))")
+            tail.append(stable ? "stable" : "drift(\(Int(sf.midX)),\(Int(sf.midY))→\(clampedInt(f.midX)),\(clampedInt(f.midY)))")
         } else {
             tail.append("no-snap")
         }
@@ -8179,7 +8196,7 @@ class ActionHandler {
                 tapTargetFrame = f
                 let r = fastHandler.fastTap(x: f.midX, y: f.midY)
                 if r.1 != nil { return r }
-                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(Int(f.midX)),\(Int(f.midY))) from the tree snapshot"),
+                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(clampedInt(f.midX)),\(clampedInt(f.midY))) from the tree snapshot"),
                          "hint": .string(coordsOnlyNote ?? slowTreeNote(cmd.bundleId ?? resolveForegroundBundleId()))], nil)
             }
             return (nil, JSONRPCError(
@@ -8241,7 +8258,7 @@ class ActionHandler {
             }
             if let error = error { return (nil, error) }
             guard let path = path else { return (nil, .internalError) }
-            let record = XCSynthesizedEventRecord(name: "Continuous Path Drag")
+            let record = XCSynthesizedEventRecord.touches("Continuous Path Drag")
             iCTRLUITests.logBuffer.append(TouchInjection.describe(path.points[0], "drag path from"))
             let touch = XCPointerEventPath(forTouchAt: TouchInjection.point(path.points[0]), offset: 0.0)
             touch.pressDown(atOffset: 0.0)
@@ -8287,7 +8304,7 @@ class ActionHandler {
 
         let duration = cmd.duration ?? 0.5
 
-        let eventRecord = XCSynthesizedEventRecord(name: "Drag")
+        let eventRecord = XCSynthesizedEventRecord.touches("Drag")
         let startPoint = CGPoint(x: fromX, y: fromY)
         let endPoint = CGPoint(x: toX, y: toY)
         iCTRLUITests.logBuffer.append(TouchInjection.describe(startPoint, "drag from") + " to (\(Int(toX)),\(Int(toY)))")

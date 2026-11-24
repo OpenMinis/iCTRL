@@ -333,5 +333,15 @@ for r in [TouchRotation.none, .cw, .ccw, .half] {
 }
 expect(TouchSpace.detect(upright: pattern, uw: 40, uh: 60, raw: [], rw: 7, rh: 9) == nil, "no fitting size: nil")
 
+// MARK: frame values that must not trap
+// The 1.98.21 crash: page_source's live renderer turned a frame value below
+// Int.min (an infinite or null accessibility frame) into Int and trapped.
+expect(clampedInt(CGRect.infinite.minY) == 0, "infinite frame origin → 0")
+expect(clampedInt(CGRect.null.minX) == 0, "null frame origin → 0")
+expect(clampedInt(CGFloat.nan) == 0 && clampedInt(-CGFloat.infinity) == 0, "NaN and -inf → 0")
+expect(clampedInt(CGFloat(-9.3e18)) == 0 && clampedInt(CGFloat(1e300)) == 0, "out of Int range → 0")
+expect(clampedInt(CGFloat(328.7)) == 328 && clampedInt(-12.9) == -12, "ordinary values truncate as Int() does")
+expect(AppViewportResolver.describe(CGRect.infinite) == "0,0 0x0", "describe never traps")
+
 print("AppViewport: \(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

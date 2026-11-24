@@ -33,4 +33,7 @@ wired iCTRLUITests/FastActionHandler.swift 'XCPointerEventPath(forTouchAt: Touch
 wired iCTRLUITests/FastActionHandler.swift 'eventPath.move(to: TouchInjection.point(endPoint), atOffset: duration)'
 wired iCTRLUITests/ActionHandler.swift 'touch.move(to: TouchInjection.point(sample.point), atOffset: sample.offset)'
 wired iCTRLUITests/ActionHandler.swift 'TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }'
+wired iCTRLUITests/ActionHandler.swift 'TouchInjection.orientationProvider = { [weak self] in self?.springboardInterfaceOrientation() ?? 0 }'
+wired iCTRLUITests/FastActionHandler.swift 'let eventRecord = XCSynthesizedEventRecord.touches("Fast Tap")'
+wired iCTRLUITests/ActionHandler.swift 'let key = "\(s.elementType.rawValue)|\(clampedInt(f.minX)),\(clampedInt(f.minY)),'
 echo "AppViewport: call sites wired"

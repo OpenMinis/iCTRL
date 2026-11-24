@@ -1852,9 +1852,15 @@ static NSDictionary *ICTRLPlacementFor(NSString *bid, CGRect root, NSString *lab
 static void ICTRLMapTree(id node, CGFloat ox, CGFloat oy, CGFloat sx, CGFloat sy, NSInteger depth) {
     if (!node || depth > 256) { return; }
     CGRect f = ICTRLFrameOfNode(node);
-    CGRect m = CGRectMake(ox + f.origin.x * sx, oy + f.origin.y * sy, f.size.width * sx, f.size.height * sy);
-    // Throws when the class has no settable frame; the caller catches.
-    [node setValue:[NSValue valueWithCGRect:m] forKey:@"frame"];
+    // A null or infinite frame (offscreen, unplaced) has no position to map:
+    // leave it as it is.
+    BOOL placeable = isfinite(f.origin.x) && isfinite(f.origin.y) && isfinite(f.size.width) && isfinite(f.size.height)
+        && fabs(f.origin.x) < 1e7 && fabs(f.origin.y) < 1e7 && fabs(f.size.width) < 1e7 && fabs(f.size.height) < 1e7;
+    if (placeable) {
+        CGRect m = CGRectMake(ox + f.origin.x * sx, oy + f.origin.y * sy, f.size.width * sx, f.size.height * sy);
+        // Throws when the class has no settable frame; the caller catches.
+        [node setValue:[NSValue valueWithCGRect:m] forKey:@"frame"];
+    }
     SEL s = NSSelectorFromString(@"children");
     if (![node respondsToSelector:s]) { return; }
     id kids = [node performSelector:s];
