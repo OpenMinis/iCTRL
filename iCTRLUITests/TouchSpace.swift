@@ -88,12 +88,13 @@ enum TouchSpace {
 /// The touch-space setting and what was detected, shared by every place that
 /// injects touches.
 final class TouchInjection {
-    /// auto: with several displays (iPhone Duo), a tap aimed at an app goes
-    ///   to that app's display at the point XCTest turns for it (`display`);
-    ///   otherwise records carry SpringBoard's interface orientation.
-    /// display: always route app-aimed taps that way.
-    /// xctest: ref taps use XCTest's own element coordinate tap (slow,
-    ///   waits for the app to idle) — the reference to compare against.
+    /// auto: with several displays (iPhone Duo) touches go through XCTest's
+    ///   own taps (`xctest`) — on the Duo the system drops the runner's
+    ///   synthesized events, display ID or not, and XCTest's are delivered;
+    ///   otherwise synthesized records carry SpringBoard's orientation.
+    /// xctest: always XCTest's own taps: element taps for refs, coordinate
+    ///   taps (press, drag) for points.
+    /// display: synthesized records sent to the app window's display.
     /// screen: plain portrait records, points as given (the old behaviour).
     /// cw / ccw / half: plain records, points turned by hand that way.
     enum Mode: String { case auto, display, xctest, screen, cw, ccw, half }
@@ -120,6 +121,15 @@ final class TouchInjection {
     /// 0 unknown) for orientation-aware records; installed by ActionHandler.
     static var orientationProvider: (() -> Int)?
     static var orientation = 0
+    /// How many displays XCTest lists; set by ActionHandler.
+    static var displayCount: () -> Int = { 1 }
+    /// Whether the last touch went through XCTest's own taps.
+    static var lastWasNative = false
+
+    /// Whether touches go through XCTest's own taps right now.
+    static func useNative() -> Bool {
+        mode == .xctest || (mode == .auto && displayCount() > 1)
+    }
 
     static let ttl: TimeInterval = 10
 
@@ -166,7 +176,9 @@ final class TouchInjection {
     static var spaceName: String {
         var s: String
         switch mode {
-        case .auto, .display, .xctest: s = orientation > 0 ? "orientation-\(orientation)" : "screen"
+        case .xctest: s = "xctest"
+        case .auto: s = useNative() ? "xctest" : (orientation > 0 ? "orientation-\(orientation)" : "screen")
+        case .display: s = orientation > 0 ? "orientation-\(orientation)" : "screen"
         case .screen: s = "screen"
         default: s = "turned-" + mode.rawValue
         }

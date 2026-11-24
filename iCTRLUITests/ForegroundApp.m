@@ -2043,8 +2043,11 @@ static id ICTRLRawSnapshot(id element) {
         SEL atSel = NSSelectorFromString(@"elementBoundByIndex:");
         id (*atFn)(id, SEL, NSUInteger) = (id (*)(id, SEL, NSUInteger))objc_msgSend;
         id windowSnap = nil;
+        id windowElement = nil;
+        CGRect windowFrame = CGRectZero;
         for (NSUInteger i = 0; i < 4 && [windows respondsToSelector:atSel]; i++) {
-            id snap = ICTRLRawSnapshot(atFn(windows, atSel, i));
+            id el = atFn(windows, atSel, i);
+            id snap = ICTRLRawSnapshot(el);
             if (!snap) { break; }
             CGRect f = ICTRLFrameOfNode(snap);
             id did = ICTRLKVC(snap, @"displayID");
@@ -2052,12 +2055,36 @@ static id ICTRLRawSnapshot(id element) {
                               NSStringFromCGRect(f), did ?: @"?"]];
             if (![did isKindOfClass:[NSNumber class]] || CGRectIsEmpty(f)) { continue; }
             windowSnap = snap;
+            windowElement = el;
+            windowFrame = f;
             out[@"display_id"] = did;
             out[@"window"] = NSStringFromCGRect(f);
+            out[@"window_index"] = @(i);
             break;
         }
         out[@"notes"] = [notes componentsJoinedByString:@"; "];
         if (!windowSnap) { return out; }
+
+        // XCTest's own answer first: a coordinate anchored on the window, at
+        // the app point, and its screenPoint — what XCUICoordinate.tap sends.
+        @try {
+            SEL cSel = NSSelectorFromString(@"coordinateWithNormalizedOffset:");
+            SEL oSel = NSSelectorFromString(@"coordinateWithOffset:");
+            if ([windowElement respondsToSelector:cSel]) {
+                id (*cFn)(id, SEL, CGVector) = (id (*)(id, SEL, CGVector))objc_msgSend;
+                id origin = cFn(windowElement, cSel, CGVectorMake(0, 0));
+                id at = [origin respondsToSelector:oSel]
+                    ? cFn(origin, oSel, CGVectorMake(appPoint.x - windowFrame.origin.x, appPoint.y - windowFrame.origin.y)) : nil;
+                id sp = ICTRLKVC(at, @"screenPoint");
+                if ([sp isKindOfClass:[NSValue class]]) {
+                    CGPoint q = [sp CGPointValue];
+                    out[@"screen_point_x"] = @(q.x);
+                    out[@"screen_point_y"] = @(q.y);
+                }
+            }
+        } @catch (NSException *e) {
+            out[@"screen_point_error"] = e.reason ?: e.name;
+        }
 
         // The same turn XCUICoordinate.screenPoint applies before synthesis.
         SEL tSel = NSSelectorFromString(@"point:transformedForEventSynthesisFromOrientation:error:");
@@ -2074,21 +2101,28 @@ static id ICTRLRawSnapshot(id element) {
             [inv setArgument:&errPtr atIndex:4];
             [inv invoke];
             const char *rt = sig.methodReturnType;
+            // Skip type qualifiers (r, n, o, …) before the type itself.
+            while (*rt && strchr("rnNoORV", *rt)) { rt++; }
             CGPoint q = CGPointZero;
             BOOL got = NO;
+            NSString *returned = [NSString stringWithUTF8String:sig.methodReturnType];
             if (rt[0] == '{') {
                 [inv getReturnValue:&q]; got = YES;
             } else if (rt[0] == '@') {
                 __unsafe_unretained id r = nil;
                 [inv getReturnValue:&r];
+                returned = [NSString stringWithFormat:@"%@ %@", returned, r ? NSStringFromClass([r class]) : @"nil"];
                 id v = ICTRLKVC(r, @"point");
                 if ([v isKindOfClass:[NSValue class]]) { q = [v CGPointValue]; got = YES; }
+                else if ([r isKindOfClass:[NSValue class]]) { q = [r CGPointValue]; got = YES; }
             }
             if (got && !err && isfinite(q.x) && isfinite(q.y)) {
                 out[@"x"] = @(q.x);
                 out[@"y"] = @(q.y);
             } else {
-                out[@"transform_error"] = err.localizedDescription ?: @"no point returned";
+                out[@"transform_error"] = [NSString stringWithFormat:@"%@ (returns %@)",
+                                           err ? [NSString stringWithFormat:@"%@ %ld: %@", err.domain, (long)err.code,
+                                                  err.localizedDescription] : @"no point returned", returned];
             }
         } else {
             out[@"transform_error"] = @"window snapshot can't turn points";

@@ -40,5 +40,9 @@ wired iCTRLUITests/ActionHandler.swift 'let r = routedTap(bid: bid, at: CGPoint(
 wired iCTRLUITests/ActionHandler.swift 'let r = routedTap(bid: refBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)'
 wired iCTRLUITests/ActionHandler.swift 'var r = routedTap(bid: target, at: CGPoint(x: x, y: y)) ?? fastHandler.fastTap(x: x, y: y)'
 wired iCTRLUITests/ActionHandler.swift 'data["split_probe"] = .object(o)'
+wired iCTRLUITests/ActionHandler.swift 'if TouchInjection.useNative(), let refId = cmd.ref {'
+wired iCTRLUITests/ActionHandler.swift 'data["touch_may_be_dropped"] = .bool(true)'
+wired iCTRLUITests/ActionHandler.swift 'EventTracer.install()'
+wired iCTRLUITests/FastActionHandler.swift 'guard nativeTap(at: CGPoint(x: x, y: y)) else'
 wired iCTRLUITests/ActionHandler.swift 'let key = "\(s.elementType.rawValue)|\(clampedInt(f.minX)),\(clampedInt(f.minY)),'
 echo "AppViewport: call sites wired"

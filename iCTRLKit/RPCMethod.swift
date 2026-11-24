@@ -27,7 +27,7 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "nearby_discovery", type: "boolean", required: false, description: "Advertise to nearby Apple devices over peer-to-peer Wi-Fi (needs allow_remote_access). Switching it on is accepted only from this device (the iCTRL app or USB); switching it off from anyone"),
                 RPCParamDef(name: "device_name", type: "string", required: false, description: "Name advertised to nearby (peer-to-peer) clients, at most 63 bytes; \"\" restores the default (model plus a short device id)"),
                 RPCParamDef(name: "stop_server", type: "boolean", required: false, description: "true = stop the service (stops listening ~1s after replying). Re-launch the runner to restart; tokens persist."),
-                RPCParamDef(name: "touch_space", type: "string", required: false, description: "How touches are sent: auto (default; with several displays, as on an iPhone Duo, a tap aimed at an app goes to the display of that app's window at the point XCTest turns for it; otherwise records carry SpringBoard's interface orientation), display (always route app-aimed taps that way), xctest (ref taps use XCTest's own element coordinate tap; slow), screen (plain portrait records, the old behaviour), or cw/ccw/half (points turned by hand, for testing). Persisted."),
+                RPCParamDef(name: "touch_space", type: "string", required: false, description: "How touches are sent: auto (default; with several displays, as on an iPhone Duo, through XCTest's own taps — element taps for refs, coordinate taps, presses and drags for points — since the system drops the runner's synthesized events there; otherwise synthesized records carrying SpringBoard's interface orientation), xctest (always XCTest's own taps), display (synthesized records sent to the app window's display), screen (plain portrait records, the old behaviour), or cw/ccw/half (points turned by hand, for testing). Persisted."),
                 RPCParamDef(name: "touch_scale_x", type: "number", required: false, description: "Diagnostics: multiply injected x by this (0.25-4, default 1). Not persisted."),
                 RPCParamDef(name: "touch_scale_y", type: "number", required: false, description: "Diagnostics: multiply injected y by this (0.25-4, default 1). Not persisted."),
             ],
@@ -381,7 +381,7 @@ struct RPCMethodRegistry {
     /// release that added the encrypted auth channel plus the docs/Skill,
     /// clear-text, page-source, and reliability improvements. Single source of
     /// truth for /schema AND device_info.
-    static let serverVersion = "1.98.23"
+    static let serverVersion = "1.98.24"
 
     /// When this binary was built, as "YYYY-MM-DD HH:MM".
     ///

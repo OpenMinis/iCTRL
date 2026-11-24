@@ -165,6 +165,8 @@ class ActionHandler {
         }
         TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }
         TouchInjection.orientationProvider = { [weak self] in self?.springboardInterfaceOrientation() ?? 0 }
+        TouchInjection.displayCount = { [weak self] in self?.displays().count ?? 1 }
+        EventTracer.install()
     }
 
     /// The app actually in front, or nil if it can't be told.
@@ -721,7 +723,7 @@ class ActionHandler {
     /// coordinates. nil = routing doesn't apply; send the usual way.
     private func routedTap(bid: String?, at p: CGPoint) -> ([String: JSONValue]?, JSONRPCError?)? {
         let mode = TouchInjection.mode
-        guard mode == .display || (mode == .auto && displays().count > 1) else { return nil }
+        guard mode == .display else { return nil }
         guard let bid = bid, !bid.isEmpty, bid != "com.apple.springboard" else { return nil }
         let ap = placement(of: bid)?.viewport?.toApp(p) ?? p
         var line = "🖥 \(bid) tap (\(clampedInt(p.x)),\(clampedInt(p.y))) app (\(clampedInt(ap.x)),\(clampedInt(ap.y)))"
@@ -736,13 +738,18 @@ class ActionHandler {
         }
         let orientation = (t["orientation"] as? NSNumber)?.intValue ?? 1
         var q = p
-        if let x = (t["x"] as? NSNumber)?.doubleValue, let y = (t["y"] as? NSNumber)?.doubleValue {
+        if let x = (t["screen_point_x"] as? NSNumber)?.doubleValue, let y = (t["screen_point_y"] as? NSNumber)?.doubleValue {
+            q = CGPoint(x: x, y: y)
+            line += " XCTest screenPoint (\(clampedInt(x)),\(clampedInt(y)))"
+        } else if let x = (t["x"] as? NSNumber)?.doubleValue, let y = (t["y"] as? NSNumber)?.doubleValue {
             q = CGPoint(x: x, y: y)
         } else {
-            line += " transform failed (\(t["transform_error"] ?? "?")), screen point used"
+            line += " no screenPoint (\(t["screen_point_error"] ?? "none")), transform failed (\(t["transform_error"] ?? "?")), screen point used"
         }
+        if let e = t["transform_error"] { line += " [transform: \(e)]" }
         iCTRLUITests.logBuffer.append(line + " → display \(did) orientation \(orientation) at (\(clampedInt(q.x)),\(clampedInt(q.y)))")
-        return fastHandler.routedTap(screen: p, injected: q, displayID: did, orientation: orientation)
+        let pid = ForegroundApp.processID(forBundleID: bid)
+        return fastHandler.routedTap(screen: p, injected: q, displayID: did, orientation: orientation, targetPID: pid)
     }
 
     /// Apps that host the agent itself and sit beside the target in split
@@ -1108,6 +1115,17 @@ class ActionHandler {
             }
         }
 
+        // What the touch actually carried (EventTracer): XCTest's own taps and
+        // the runner's, side by side in the log.
+        for line in EventTracer.drainLines() { iCTRLUITests.logBuffer.append("🧬 " + line) }
+        if Self.pointTapMethods.contains(method), !TouchInjection.lastWasNative, var data = result.0,
+           case .object(let st)? = data["settle"], case .bool(false)? = st["screen_changed"] {
+            data["touch_may_be_dropped"] = .bool(true)
+            let hint = "Nothing on screen changed after this synthesized touch. On some devices (iPhone Duo) the system " +
+                "drops synthesized touches while XCTest's own taps get through: try config{touch_space:\"xctest\"}."
+            if case .string(let old)? = data["hint"] { data["hint"] = .string(hint + " " + old) } else { data["hint"] = .string(hint) }
+            result = (data, result.1)
+        }
         if let before = probeBefore, var data = result.0 {
             let after = splitProbe()
             var o: [String: JSONValue] = [:]
@@ -1857,8 +1875,10 @@ class ActionHandler {
                                          "springboard_interface_orientation": .int(TouchInjection.orientation),
                                          "displays": .array(displays().map { d in
                                              .object(d.mapValues { v -> JSONValue in
-                                                 if let b = v as? Bool { return .bool(b) }
-                                                 if let n = v as? NSNumber { return .double(n.doubleValue) }
+                                                 // NSNumber(1) bridges to Bool too: test the real type.
+                                                 if let n = v as? NSNumber {
+                                                     return CFGetTypeID(n) == CFBooleanGetTypeID() ? .bool(n.boolValue) : .double(n.doubleValue)
+                                                 }
                                                  return .string("\(v)")
                                              })
                                          }),
@@ -2149,7 +2169,7 @@ class ActionHandler {
         // route below costs ~5 whole-app walks (exists, hittable, frame,
         // label, type) — ~0.1s each on a light app, seconds each on a heavy
         // one, where a walk can also time out and be retried.
-        if cmd.fast != false, TouchInjection.mode != .xctest, let refId = cmd.ref, let ref = refStore[refId], nowMonotonic - ref.createdAt <= Self.refTTL,
+        if cmd.fast != false, !TouchInjection.useNative(), let refId = cmd.ref, let ref = refStore[refId], nowMonotonic - ref.createdAt <= Self.refTTL,
            let bid = ref.bundleId, bid != "com.apple.springboard", isInFront(bid),
            let hit = boundedRefHit(ref) {
             let f = hit.frame
@@ -2170,12 +2190,17 @@ class ActionHandler {
         }
         // touch_space "xctest": XCTest's own element tap, the reference the
         // other modes are compared against. Slow — it waits for the app to idle.
-        if TouchInjection.mode == .xctest, let refId = cmd.ref {
+        if TouchInjection.useNative(), let refId = cmd.ref {
             let (el, err) = resolveRefForAction(refId)
             if let err = err { return (nil, err) }
             let label = el!.label
-            iCTRLUITests.logBuffer.append("👆 tap ref \(refId) ('\(label)') via XCTest element coordinate")
-            el!.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            if let bid = refStore[refId]?.bundleId, bid != "com.apple.springboard", let e = alertRaisedBeforeTouch() { return (nil, e) }
+            TouchInjection.lastWasNative = true
+            let t0 = nowMonotonic
+            let failed = ObjCException.catching { el!.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+            iCTRLUITests.logBuffer.append(String(format: "👆 tap ref %@ ('%@') via XCTest element tap, %.0fms%@", refId, label,
+                                                 (nowMonotonic - t0) * 1000, failed.map { " — failed: \($0)" } ?? ""))
+            if let f = failed { return (nil, .serverError("XCTest element tap failed: \(f)")) }
             return (["message": .string("Tapped ref \(refId) ('\(label)') via XCTest's element tap"),
                      "touch": .object(["space": .string("xctest")])], nil)
         }
@@ -8292,6 +8317,14 @@ class ActionHandler {
         if let err = splitRefusal(targetBid, at: CGPoint(x: cx, y: cy), method: "find_and_tap") { return (nil, err) }
         if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
         tapTargetFrame = f
+        if TouchInjection.useNative() {
+            TouchInjection.lastWasNative = true
+            if let f = ObjCException.catching({ element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }) {
+                return (nil, .serverError("find_and_tap: XCTest element tap failed: \(f)"))
+            }
+            return (["message": .string("find_and_tap '\(label.isEmpty ? elementId : label)' via XCTest's element tap"),
+                     "matched": .string(String(describing: match))], nil)
+        }
         let synth = routedTap(bid: targetBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
         let usedNative = synth.1 != nil
         if let e = synth.1, !nativeActionsSafe(for: targetBid) { return (nil, e) }
@@ -8355,6 +8388,13 @@ class ActionHandler {
         if let err = splitRefusal(targetBid, at: CGPoint(x: tx, y: ty), method: "tap_element") { return (nil, err) }
         if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
         tapTargetFrame = f
+        if TouchInjection.useNative() {
+            TouchInjection.lastWasNative = true
+            if let e = ObjCException.catching({ element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }) {
+                return (nil, .serverError("tap_element: XCTest element tap failed: \(e)"))
+            }
+            return (["message": .string("Tapped element '\(label.isEmpty ? elementId : label)' via XCTest's element tap")], nil)
+        }
         let r = routedTap(bid: targetBid, at: CGPoint(x: tx, y: ty)) ?? fastHandler.fastTap(x: tx, y: ty)
         if let e = r.1 {   // fallback only if synthesized tap failed, and never by the app's own frames
             guard nativeActionsSafe(for: targetBid) else { return (nil, e) }

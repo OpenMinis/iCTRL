@@ -114,3 +114,64 @@ Not found: a per-event scene identifier. Routing to one scene within a display i
 - appium #3161 reports element taps also failing when unfolded. vory and shaman report them working. The difference is unexplained.
 - The Apple docs pages for `XCUIScreen.screens` and `main` could not be read through the fetcher. They exist at <https://developer.apple.com/documentation/xcuiautomation/xcuiscreen/screens> and <https://developer.apple.com/documentation/xcuiautomation/xcuiscreen/main>.
 - No Apple documentation or WWDC session covers XCTest and split view or multiple scenes. None was found.
+
+
+---
+
+## 8. Update after the 1.98.23 device run (full screen, Ctrip alone on the inner panel)
+
+### What the run showed
+
+- `displays`: `[{display_id 2, main}, {display_id 1}]`.
+  - The `display_id:true` in the reply was a reporting bug: NSNumber(1) bridged to Bool. Fixed in 1.98.24.
+  - So on this real device, **main is display 2**, and Ctrip is on it. This differs from the simulator reports, where main is the cover.
+- `UIScreen` bounds 871x669, native 2007x2613.
+- `auto` (display routing) sent `display 2`, `orientation 3`, at (234,99).
+  - The window-snapshot turn failed ("no point returned").
+  - **Ctrip did not react.**
+- `touch_space:"xctest"` used `XCUIElement.coordinate(0.5,0.5).tap()` and **Ctrip opened 机票**: labels went from 11 to 3.
+
+### Conclusion so far
+
+The display ID was not what was missing: our record already named display 2, the same as main. In full screen, on this device, the runner's synthesized touches are dropped and XCTest's own tap is delivered.
+
+What XCTest's tap adds beyond our record is not yet confirmed. Candidates, from the selectors present in XCUIAutomation:
+
+1. **The point.** XCTest sends `XCUICoordinate.screenPoint`, turned for synthesis from the app's interface orientation (3 here). Our display-mode record fell back to the untransformed screen point when the turn failed.
+   - The hand-turned cw/ccw tries on 1.98.22 used the 466x678 screen size from the earlier split session. They were **not** a valid test of a turn on this 871x669 panel.
+2. **The target process.** XCTest's event target has `_targetProcessID` / `setTargetProcessID:`. Our records never set it.
+3. **The path.** Element taps go through `_dispatchEventWithEventBuilder:eventSynthesizer:withSnapshot:applicationSnapshot:process:error:` and `XCUIDevice.eventSynthesizer synthesizeEvent:completion:`. Ours go through `synthesizeWithError:`.
+
+### 1.98.24
+
+- **EventTracer** (`iCTRLUITests/EventTracer.m`) wraps:
+  - `initWithName:displayID:interfaceOrientation:` and `initWithName:interfaceOrientation:`
+  - `initForTouchAtPoint:offset:` and `moveToPoint:atOffset:`
+  - `synthesizeWithError:`
+  - the event synthesizer's `synthesizeEvent:completion:`
+
+  It logs each one's arguments, plus the record's name, displayID, interfaceOrientation and targetProcessID, and the number of paths. The log lines start with 🧬. One XCTest tap and one runner tap, side by side, answer question 1 directly.
+- **Display routing** (`touch_space:"display"`) now:
+  - uses XCTest's own `screenPoint`, from a coordinate anchored on the app's window at the app point;
+  - sets `targetProcessID` to the app's pid;
+  - logs the window-snapshot turn's failure: the error, the return type and the class.
+- **Default `auto` on a device with more than one display uses XCTest's own taps:**
+  - element taps for refs, `find_and_tap` and `tap_element`;
+  - SpringBoard-anchored `XCUICoordinate` tap, double tap, press, and press-drag for points, swipes and key taps.
+
+  Quiescence waits are already disabled (QuiescenceDisabler), so the cost is the element resolution, not idle waits. Single-display devices keep the synthesized path.
+- **`touch_may_be_dropped: true`**, plus a hint to switch to `xctest`, whenever a synthesized tap is followed by no screen change.
+- Still not done: continuous drag paths (`drag{points}`) stay synthesized, because XCTest has no multi-point drag.
+
+### Steps for the assistant on the device (1.98.24)
+
+1. **Full screen, Ctrip:** in `auto`, `find_element 机票` then `tap{ref}`. Expect a jump, `touch.space = "xctest"`, and 🧬 lines for XCTest's record.
+2. Same screen, after going back: `config{touch_space:"display"}` then `tap{ref}`. Send `logs{text:"🧬"}` and `logs{text:"🖥"}`. This compares our record, now with screenPoint and pid, against XCTest's.
+3. **Split view (Minis left, Ctrip right):** `config{touch_space:"auto"}`, then `tap{ref}` on 机票. Send `split_probe`, which should show Ctrip changed and Minis unchanged.
+4. Coordinate taps in split view: `tap{x,y}` inside Ctrip's pane, with `bundle_id:"ctrip.com"`. Send `split_probe`.
+
+### Still unverified
+
+- Everything in 1.98.24 on the device.
+- Whether a SpringBoard-anchored XCTest coordinate reaches an app in split view, given the vory report that app-anchored coordinates went to the cover on the simulator. On this device main is the panel the apps are on, so it should.
+- Speed of element taps on heavy apps.
