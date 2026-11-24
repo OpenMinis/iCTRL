@@ -659,6 +659,14 @@ class ActionHandler {
             guard let d = ForegroundApp.viewport(forBundleID: bid) as? [String: Any],
                   let pl = AppPlacement(dictionary: d) else { continue }
             var o: [String: JSONValue] = ["bundle_id": .string(bid), "coordinate_mapping": .string(pl.state)]
+            // Which display the app's windows are on: on an iPhone Duo a touch
+            // record without it goes to the main (cover) display.
+            if bids.count > 1 || pl != .fullScreen || displays().count > 1,
+               let t = ForegroundApp.displayTarget(forBundleID: bid, appPoint: .zero) as? [String: Any] {
+                if let d = t["display_id"] as? NSNumber { o["window_display_id"] = .double(d.doubleValue) }
+                if let n = t["notes"] as? String { o["windows"] = .string(n) }
+                if let r = t["orientation"] as? NSNumber { o["interface_orientation"] = .int(r.intValue) }
+            }
             switch pl {
             case .fullScreen:
                 o["frame"] = Self.rectJSON(CGRect(origin: .zero, size: pointSize.size))
@@ -680,6 +688,89 @@ class ActionHandler {
             out.append(.object(o))
         }
         return (split || bids.count > 1, out)
+    }
+
+    // MARK: - Display routing
+
+    private var displayCache: (list: [[String: Any]], at: TimeInterval)?
+
+    /// XCTest's displays, re-read every 30s. Two on an iPhone Duo.
+    private func displays() -> [[String: Any]] {
+        if let c = displayCache, nowMonotonic - c.at < 30 { return c.list }
+        let list = (ForegroundApp.displayInventory() as? [[String: Any]]) ?? []
+        displayCache = (list, nowMonotonic)
+        iCTRLUITests.logBuffer.append("🖥 displays: " + (list.isEmpty ? "none listed" : list.map { d in
+            "\(d["display_id"] ?? "?")" + ((d["main"] as? Bool) == true ? " (main)" : "") + " @\(d["scale"] ?? "?")x"
+        }.joined(separator: ", ")))
+        return list
+    }
+
+    /// The app drawn at screen point `p` in split view, from known placements.
+    private func appDrawn(at p: CGPoint) -> String? {
+        for (bid, d) in ForegroundApp.allViewports() {
+            guard let dict = d as? [String: Any], let pl = AppPlacement(dictionary: dict), let r = pl.pane,
+                  r.insetBy(dx: -1, dy: -1).contains(p) else { continue }
+            return bid
+        }
+        return nil
+    }
+
+    /// A tap meant for app `bid` at screen point `p`, sent as XCTest's own
+    /// element taps are on a device with several displays: to the display of
+    /// the app's window, at the point XCTest turns for it from the app's own
+    /// coordinates. nil = routing doesn't apply; send the usual way.
+    private func routedTap(bid: String?, at p: CGPoint) -> ([String: JSONValue]?, JSONRPCError?)? {
+        let mode = TouchInjection.mode
+        guard mode == .display || (mode == .auto && displays().count > 1) else { return nil }
+        guard let bid = bid, !bid.isEmpty, bid != "com.apple.springboard" else { return nil }
+        let ap = placement(of: bid)?.viewport?.toApp(p) ?? p
+        var line = "🖥 \(bid) tap (\(clampedInt(p.x)),\(clampedInt(p.y))) app (\(clampedInt(ap.x)),\(clampedInt(ap.y)))"
+        guard let t = ForegroundApp.displayTarget(forBundleID: bid, appPoint: ap) as? [String: Any] else {
+            iCTRLUITests.logBuffer.append(line + " → no app; sent the usual way")
+            return nil
+        }
+        if let n = t["notes"] as? String, !n.isEmpty { line += " [\(n)]" }
+        guard let did = (t["display_id"] as? NSNumber)?.uint64Value else {
+            iCTRLUITests.logBuffer.append(line + " → no window names a display; sent the usual way")
+            return nil
+        }
+        let orientation = (t["orientation"] as? NSNumber)?.intValue ?? 1
+        var q = p
+        if let x = (t["x"] as? NSNumber)?.doubleValue, let y = (t["y"] as? NSNumber)?.doubleValue {
+            q = CGPoint(x: x, y: y)
+        } else {
+            line += " transform failed (\(t["transform_error"] ?? "?")), screen point used"
+        }
+        iCTRLUITests.logBuffer.append(line + " → display \(did) orientation \(orientation) at (\(clampedInt(q.x)),\(clampedInt(q.y)))")
+        return fastHandler.routedTap(screen: p, injected: q, displayID: did, orientation: orientation)
+    }
+
+    /// Apps that host the agent itself and sit beside the target in split
+    /// view: watched by the split probe even when iCTRL never launched them.
+    private static let hostApps = ["com.openminis.app"]
+
+    /// What each app in front shows, by its labels — compared before and
+    /// after a touch in split view to tell which side reacted.
+    private func splitProbe() -> [String: (hash: Int, labels: Int)] {
+        var bids = Set<String>()
+        for (bid, d) in ForegroundApp.allViewports() {
+            if let dict = d as? [String: Any], (dict["state"] as? String) != "full_screen" { bids.insert(bid) }
+        }
+        if let f = resolveForegroundBundleId() { bids.insert(f) }
+        for b in Self.hostApps + recentApps.prefix(6) where !bids.contains(b) {
+            if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground { bids.insert(b) }
+        }
+        var out: [String: (hash: Int, labels: Int)] = [:]
+        for bid in bids where bid != "com.apple.springboard" && !isSlowTree(bid) {
+            guard let snap = ForegroundApp.boundedSnapshot(forBundleID: bid, maxDepth: 14, maxChildren: 20) else { continue }
+            var n = 0
+            var t: ObjCBool = false
+            guard let body = ForegroundApp.renderBoundedSnapshot(snap, maxDepth: 14, maxElements: 300,
+                                                                 nodesWritten: &n, truncated: &t) else { continue }
+            let labels = Self.screenTexts(body).map(\.text)
+            out[bid] = (labels.joined(separator: "|").hashValue, labels.count)
+        }
+        return out
     }
 
     /// A compact hint object attached to spatial-action responses so the model
@@ -812,6 +903,9 @@ class ActionHandler {
         // front back to the app — that's not the action switching apps.
         let alertBefore = pidBefore > 0 && systemAlertUp()
         let pageCheck = blind ? samePageCheck(before: baseline, typing: method == "type" || method == "clear_text") : nil
+
+        // Split view: which side reacts to a touch, read from both trees.
+        let probeBefore = Self.pointTapMethods.contains(method) && ForegroundApp.splitViewActive() ? splitProbe() : nil
 
         readLaps = []
         var result = dispatchInner(method: method, cmd: cmd)
@@ -1012,6 +1106,22 @@ class ActionHandler {
                     "opened it). Read before going on; activate_app returns to the previous app." + old)
                 result = (data, result.1)
             }
+        }
+
+        if let before = probeBefore, var data = result.0 {
+            let after = splitProbe()
+            var o: [String: JSONValue] = [:]
+            for bid in Set(before.keys).union(after.keys) {
+                switch (before[bid], after[bid]) {
+                case let (b?, a?): o[bid] = .string(b.hash == a.hash ? "unchanged" : "changed (\(b.labels)→\(a.labels) labels)")
+                case (nil, _?): o[bid] = .string("appeared")
+                default: o[bid] = .string("not read after")
+                }
+            }
+            data["split_probe"] = .object(o)
+            iCTRLUITests.logBuffer.append("🪟 \(method) split probe: " + o.sorted { $0.key < $1.key }
+                .map { "\($0.key) \($0.value.stringValue ?? "")" }.joined(separator: ", "))
+            result = (data, result.1)
         }
 
         // After the settle hint, so this one — the more important — reads first.
@@ -1745,6 +1855,13 @@ class ActionHandler {
         result["touch_space"] = .object(["mode": .string(TouchInjection.mode.rawValue),
                                          "injected_as": .string(TouchInjection.spaceName),
                                          "springboard_interface_orientation": .int(TouchInjection.orientation),
+                                         "displays": .array(displays().map { d in
+                                             .object(d.mapValues { v -> JSONValue in
+                                                 if let b = v as? Bool { return .bool(b) }
+                                                 if let n = v as? NSNumber { return .double(n.doubleValue) }
+                                                 return .string("\(v)")
+                                             })
+                                         }),
                                          "geometry": .string(TouchInjection.detail)])
         result["split_screen"] = .bool(layout.split)
         result["app_frames"] = .array(layout.frames)
@@ -2032,7 +2149,7 @@ class ActionHandler {
         // route below costs ~5 whole-app walks (exists, hittable, frame,
         // label, type) — ~0.1s each on a light app, seconds each on a heavy
         // one, where a walk can also time out and be retried.
-        if cmd.fast != false, let refId = cmd.ref, let ref = refStore[refId], nowMonotonic - ref.createdAt <= Self.refTTL,
+        if cmd.fast != false, TouchInjection.mode != .xctest, let refId = cmd.ref, let ref = refStore[refId], nowMonotonic - ref.createdAt <= Self.refTTL,
            let bid = ref.bundleId, bid != "com.apple.springboard", isInFront(bid),
            let hit = boundedRefHit(ref) {
             let f = hit.frame
@@ -2044,12 +2161,23 @@ class ActionHandler {
             }
             tapTargetFrame = f
             lastTapTarget = (hit.label, bid, nowMonotonic)
-            let r = fastHandler.fastTap(x: cx, y: cy)
+            let r = routedTap(bid: bid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
             if r.1 == nil {
                 var out: [String: JSONValue] = ["message": .string("Tapped ref \(refId) ('\(hit.label.isEmpty ? hit.identifier : hit.label)') at (\(Int(cx)),\(Int(cy)))")]
                 out["touch"] = r.0?["touch"]
                 return (out, nil)
             }
+        }
+        // touch_space "xctest": XCTest's own element tap, the reference the
+        // other modes are compared against. Slow — it waits for the app to idle.
+        if TouchInjection.mode == .xctest, let refId = cmd.ref {
+            let (el, err) = resolveRefForAction(refId)
+            if let err = err { return (nil, err) }
+            let label = el!.label
+            iCTRLUITests.logBuffer.append("👆 tap ref \(refId) ('\(label)') via XCTest element coordinate")
+            el!.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            return (["message": .string("Tapped ref \(refId) ('\(label)') via XCTest's element tap"),
+                     "touch": .object(["space": .string("xctest")])], nil)
         }
         // Prefer a stable element ref if provided (re-resolves the live element).
         if let refId = cmd.ref {
@@ -2073,7 +2201,7 @@ class ActionHandler {
             }
             tapTargetFrame = f
             lastTapTarget = (label, refStore[refId]?.bundleId ?? resolveForegroundBundleId() ?? "", nowMonotonic)
-            let r = fastHandler.fastTap(x: cx, y: cy)
+            let r = routedTap(bid: refBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
             if let e = r.1 {
                 // Fallback to element tap only if the synthesized tap failed —
                 // and not in split view, where XCTest aims by the app's own frames.
@@ -2106,7 +2234,8 @@ class ActionHandler {
             if let err = alertRaisedBeforeTouch(x: x, y: y) { return (nil, err) }
             if case .string(let l)? = hit?["label"] { lastTapTarget = (l, resolveForegroundBundleId() ?? "", nowMonotonic) }
             else { lastTapTarget = nil }
-            var r = fastHandler.fastTap(x: x, y: y)
+            let target = cmd.bundleId ?? appDrawn(at: CGPoint(x: x, y: y)) ?? resolveForegroundBundleId()
+            var r = routedTap(bid: target, at: CGPoint(x: x, y: y)) ?? fastHandler.fastTap(x: x, y: y)
             if var data = r.0 {
                 if var h = hit {
                     if case .string(let note)? = h.removeValue(forKey: "note") { data["hint"] = .string(note) }
@@ -8163,7 +8292,7 @@ class ActionHandler {
         if let err = splitRefusal(targetBid, at: CGPoint(x: cx, y: cy), method: "find_and_tap") { return (nil, err) }
         if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
         tapTargetFrame = f
-        let synth = fastHandler.fastTap(x: cx, y: cy)
+        let synth = routedTap(bid: targetBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
         let usedNative = synth.1 != nil
         if let e = synth.1, !nativeActionsSafe(for: targetBid) { return (nil, e) }
         if usedNative { element.tap() }
@@ -8226,7 +8355,7 @@ class ActionHandler {
         if let err = splitRefusal(targetBid, at: CGPoint(x: tx, y: ty), method: "tap_element") { return (nil, err) }
         if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
         tapTargetFrame = f
-        let r = fastHandler.fastTap(x: tx, y: ty)
+        let r = routedTap(bid: targetBid, at: CGPoint(x: tx, y: ty)) ?? fastHandler.fastTap(x: tx, y: ty)
         if let e = r.1 {   // fallback only if synthesized tap failed, and never by the app's own frames
             guard nativeActionsSafe(for: targetBid) else { return (nil, e) }
             element.tap()

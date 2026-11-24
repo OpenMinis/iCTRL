@@ -68,6 +68,31 @@ class FastActionHandler {
         }
     }
 
+    /// A tap sent to one display at a point already turned for it — how
+    /// XCTest's own element taps reach an app on an iPhone Duo's inner panel.
+    func routedTap(screen: CGPoint, injected: CGPoint, displayID: UInt64, orientation: Int)
+        -> ([String: JSONValue]?, JSONRPCError?) {
+        guard XCSynthesizedEventRecord.instancesRespond(to: NSSelectorFromString("initWithName:displayID:interfaceOrientation:")) else {
+            return (nil, .serverError("This XCTest can't address a display"))
+        }
+        lastTouchPoint = screen
+        lastTap = (screen, Date())
+        let record = XCSynthesizedEventRecord(name: "Display Tap", displayID: displayID, interfaceOrientation: orientation)
+        let path = XCPointerEventPath(forTouchAt: injected, offset: 0.0)
+        path.pressDown(atOffset: 0.0)
+        path.liftUp(atOffset: 0.05)
+        record.add(path)
+        do {
+            try record.synthesize()
+            return (["message": .string("Tapped at (\(Int(screen.x)), \(Int(screen.y)))"),
+                     "touch": .object(["x": .double(Double(screen.x)), "y": .double(Double(screen.y)),
+                                       "injected_x": .double(Double(injected.x)), "injected_y": .double(Double(injected.y)),
+                                       "space": .string("display-\(displayID) orientation-\(orientation)")])], nil)
+        } catch {
+            return (nil, .serverError("Display tap failed: \(error.localizedDescription)"))
+        }
+    }
+
     /// Two taps back to back, each its own synthesize call and no sleep between.
     /// Spacing is then whatever two IPC round-trips cost — not controlled by us,
     /// which is the whole risk: too slow and the system sees two single taps.

@@ -88,12 +88,15 @@ enum TouchSpace {
 /// The touch-space setting and what was detected, shared by every place that
 /// injects touches.
 final class TouchInjection {
-    /// auto: records carry SpringBoard's interface orientation, as XCTest's
-    ///   own taps do, and testmanagerd turns the points; points stay upright.
+    /// auto: with several displays (iPhone Duo), a tap aimed at an app goes
+    ///   to that app's display at the point XCTest turns for it (`display`);
+    ///   otherwise records carry SpringBoard's interface orientation.
+    /// display: always route app-aimed taps that way.
+    /// xctest: ref taps use XCTest's own element coordinate tap (slow,
+    ///   waits for the app to idle) — the reference to compare against.
     /// screen: plain portrait records, points as given (the old behaviour).
-    /// cw / ccw / half: plain records, points turned by hand that way — to
-    ///   test on a device without a rebuild.
-    enum Mode: String { case auto, screen, cw, ccw, half }
+    /// cw / ccw / half: plain records, points turned by hand that way.
+    enum Mode: String { case auto, display, xctest, screen, cw, ccw, half }
 
     static let defaultsKey = "ictrl.touchSpace"
     static var mode: Mode = Mode(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .auto {
@@ -140,13 +143,13 @@ final class TouchInjection {
         case .cw: return .cw
         case .ccw: return .ccw
         case .half: return .half
-        case .auto, .screen: return .none
+        case .auto, .display, .xctest, .screen: return .none
         }
     }
 
     /// The interface orientation records should carry, or 0 for a plain one.
     static func recordOrientation() -> Int {
-        guard mode == .auto else { return 0 }
+        guard mode == .auto || mode == .display else { return 0 }
         refresh()
         return orientation
     }
@@ -163,7 +166,7 @@ final class TouchInjection {
     static var spaceName: String {
         var s: String
         switch mode {
-        case .auto: s = orientation > 0 ? "orientation-\(orientation)" : "screen"
+        case .auto, .display, .xctest: s = orientation > 0 ? "orientation-\(orientation)" : "screen"
         case .screen: s = "screen"
         default: s = "turned-" + mode.rawValue
         }

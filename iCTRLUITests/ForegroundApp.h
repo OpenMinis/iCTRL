@@ -239,6 +239,20 @@ NS_ASSUME_NONNULL_BEGIN
 /// The bundle id of the app an XCUIElement belongs to, or nil.
 + (nullable NSString *)bundleIDOfElement:(id)element;
 
+// MARK: - Displays
+
+/// Every display XCTest knows (XCUIScreen.screens): display_id, main,
+/// scale. More than one on an iPhone Duo (inner and outer panel).
++ (NSArray<NSDictionary *> *)displayInventory;
+
+/// Where XCTest itself would send a touch at `appPoint` — a point in the
+/// app's OWN accessibility coordinates — for app `bundleId`, the way its
+/// element taps do on a device with several displays: the display of the
+/// app's window (display_id), the app's interface orientation, and the point
+/// turned for event synthesis by the window snapshot (x, y; absent when the
+/// turn failed). Also window (its frame) and notes. nil without a window.
++ (nullable NSDictionary *)displayTargetForBundleID:(NSString *)bundleId appPoint:(CGPoint)appPoint;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -35,5 +35,10 @@ wired iCTRLUITests/ActionHandler.swift 'touch.move(to: TouchInjection.point(samp
 wired iCTRLUITests/ActionHandler.swift 'TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }'
 wired iCTRLUITests/ActionHandler.swift 'TouchInjection.orientationProvider = { [weak self] in self?.springboardInterfaceOrientation() ?? 0 }'
 wired iCTRLUITests/FastActionHandler.swift 'let eventRecord = XCSynthesizedEventRecord.touches("Fast Tap")'
+wired iCTRLUITests/FastActionHandler.swift 'XCSynthesizedEventRecord(name: "Display Tap", displayID: displayID, interfaceOrientation: orientation)'
+wired iCTRLUITests/ActionHandler.swift 'let r = routedTap(bid: bid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)'
+wired iCTRLUITests/ActionHandler.swift 'let r = routedTap(bid: refBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)'
+wired iCTRLUITests/ActionHandler.swift 'var r = routedTap(bid: target, at: CGPoint(x: x, y: y)) ?? fastHandler.fastTap(x: x, y: y)'
+wired iCTRLUITests/ActionHandler.swift 'data["split_probe"] = .object(o)'
 wired iCTRLUITests/ActionHandler.swift 'let key = "\(s.elementType.rawValue)|\(clampedInt(f.minX)),\(clampedInt(f.minY)),'
 echo "AppViewport: call sites wired"

@@ -1977,4 +1977,126 @@ static void ICTRLApplyCachedViewport(id root, NSString *bid) {
     return bid.length ? bid : nil;
 }
 
+// MARK: - Displays
+//
+// An iPhone Duo has two displays. A touch record made without a display ID
+// goes to the main one, which need not be where the app is (the inner panel
+// when unfolded) — so taps on the right app's frames land nowhere. XCTest's
+// own element taps resolve the window's display and turn the point for it;
+// these helpers do the same with the same private calls (see the research
+// notes, and xhzq233/ios-use PR #39, which fixed this for the Duo).
+
+static id ICTRLKVC(id obj, NSString *key) {
+    if (!obj) { return nil; }
+    @try { return [obj valueForKey:key]; } @catch (__unused NSException *e) { return nil; }
+}
+
++ (NSArray<NSDictionary *> *)displayInventory {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        Class screenClass = NSClassFromString(@"XCUIScreen");
+        SEL screensSel = NSSelectorFromString(@"screens");
+        if (![screenClass respondsToSelector:screensSel]) { return out; }
+        NSArray *screens = [screenClass performSelector:screensSel];
+        for (id sc in screens) {
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            id did = ICTRLKVC(sc, @"displayID");
+            if ([did isKindOfClass:[NSNumber class]]) { d[@"display_id"] = did; }
+            id main = ICTRLKVC(sc, @"isMainScreen");
+            if ([main isKindOfClass:[NSNumber class]]) { d[@"main"] = main; }
+            id scale = ICTRLKVC(sc, @"scale");
+            if ([scale isKindOfClass:[NSNumber class]]) { d[@"scale"] = scale; }
+            [out addObject:d];
+        }
+    } @catch (__unused NSException *e) {}
+    return out;
+}
+
+/// A snapshot of an XCUIElement exactly as XCTest returns it: no split-view
+/// mapping, since XCTest's own conversions expect its own frames.
+static id ICTRLRawSnapshot(id element) {
+    if (!element) { return nil; }
+    @try {
+        SEL sel = NSSelectorFromString(@"snapshotWithError:");
+        if (![element respondsToSelector:sel]) { return nil; }
+        NSError *err = nil;
+        id (*fn)(id, SEL, NSError **) = (id (*)(id, SEL, NSError **))objc_msgSend;
+        id snap = fn(element, sel, &err);
+        return err ? nil : snap;
+    } @catch (__unused NSException *e) { return nil; }
+}
+
++ (nullable NSDictionary *)displayTargetForBundleID:(NSString *)bundleId appPoint:(CGPoint)appPoint {
+    @try {
+        Class appClass = NSClassFromString(@"XCUIApplication");
+        id (*initFn)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+        id app = initFn([appClass alloc], @selector(initWithBundleIdentifier:), bundleId);
+        if (!app) { return nil; }
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSMutableArray *notes = [NSMutableArray array];
+        id orient = ICTRLKVC(app, @"interfaceOrientation");
+        long long orientation = [orient isKindOfClass:[NSNumber class]] ? [orient longLongValue] : 1;
+        out[@"orientation"] = @(orientation);
+
+        // The app's first visible window that names its display.
+        id windows = [app performSelector:NSSelectorFromString(@"windows")];
+        SEL atSel = NSSelectorFromString(@"elementBoundByIndex:");
+        id (*atFn)(id, SEL, NSUInteger) = (id (*)(id, SEL, NSUInteger))objc_msgSend;
+        id windowSnap = nil;
+        for (NSUInteger i = 0; i < 4 && [windows respondsToSelector:atSel]; i++) {
+            id snap = ICTRLRawSnapshot(atFn(windows, atSel, i));
+            if (!snap) { break; }
+            CGRect f = ICTRLFrameOfNode(snap);
+            id did = ICTRLKVC(snap, @"displayID");
+            [notes addObject:[NSString stringWithFormat:@"window %lu %@ display %@", (unsigned long)i,
+                              NSStringFromCGRect(f), did ?: @"?"]];
+            if (![did isKindOfClass:[NSNumber class]] || CGRectIsEmpty(f)) { continue; }
+            windowSnap = snap;
+            out[@"display_id"] = did;
+            out[@"window"] = NSStringFromCGRect(f);
+            break;
+        }
+        out[@"notes"] = [notes componentsJoinedByString:@"; "];
+        if (!windowSnap) { return out; }
+
+        // The same turn XCUICoordinate.screenPoint applies before synthesis.
+        SEL tSel = NSSelectorFromString(@"point:transformedForEventSynthesisFromOrientation:error:");
+        if ([windowSnap respondsToSelector:tSel]) {
+            NSMethodSignature *sig = [windowSnap methodSignatureForSelector:tSel];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            inv.selector = tSel;
+            inv.target = windowSnap;
+            CGPoint p = appPoint;
+            NSError * __autoreleasing err = nil;
+            NSError * __autoreleasing *errPtr = &err;
+            [inv setArgument:&p atIndex:2];
+            [inv setArgument:&orientation atIndex:3];
+            [inv setArgument:&errPtr atIndex:4];
+            [inv invoke];
+            const char *rt = sig.methodReturnType;
+            CGPoint q = CGPointZero;
+            BOOL got = NO;
+            if (rt[0] == '{') {
+                [inv getReturnValue:&q]; got = YES;
+            } else if (rt[0] == '@') {
+                __unsafe_unretained id r = nil;
+                [inv getReturnValue:&r];
+                id v = ICTRLKVC(r, @"point");
+                if ([v isKindOfClass:[NSValue class]]) { q = [v CGPointValue]; got = YES; }
+            }
+            if (got && !err && isfinite(q.x) && isfinite(q.y)) {
+                out[@"x"] = @(q.x);
+                out[@"y"] = @(q.y);
+            } else {
+                out[@"transform_error"] = err.localizedDescription ?: @"no point returned";
+            }
+        } else {
+            out[@"transform_error"] = @"window snapshot can't turn points";
+        }
+        return out;
+    } @catch (NSException *e) {
+        return @{ @"transform_error": e.reason ?: e.name };
+    }
+}
+
 @end
