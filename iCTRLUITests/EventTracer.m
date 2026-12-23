@@ -93,12 +93,27 @@ static void ICTRLHookSend(Class cls, NSString *selName) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) { return; }
     if ([selName hasSuffix:@"completion:"]) {
-        typedef void (*Fn)(id, SEL, id, id);
-        Fn orig = (Fn)method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^void(id me, id record, id completion) {
-            ICTRLTrace([NSString stringWithFormat:@"send via %@: %@", NSStringFromClass([me class]), ICTRLDescribe(record)]);
-            orig(me, sel, record, completion);
-        }));
+        // It returns an object XCTest later sends -invalidate to. Dropping it
+        // made every XCTest tap fail ("-[XCTRunnerDaemonSession invalidate]").
+        char type[8] = {0};
+        method_getReturnType(m, type, sizeof(type));
+        if (type[0] == 'v') {
+            typedef void (*Fn)(id, SEL, id, id);
+            Fn orig = (Fn)method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id me, id record, id completion) {
+                ICTRLTrace([NSString stringWithFormat:@"send via %@: %@", NSStringFromClass([me class]), ICTRLDescribe(record)]);
+                orig(me, sel, record, completion);
+            }));
+        } else if (type[0] == '@') {
+            typedef id (*Fn)(id, SEL, id, id);
+            Fn orig = (Fn)method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^id(id me, id record, id completion) {
+                ICTRLTrace([NSString stringWithFormat:@"send via %@: %@", NSStringFromClass([me class]), ICTRLDescribe(record)]);
+                return orig(me, sel, record, completion);
+            }));
+        } else {
+            ICTRLTrace([NSString stringWithFormat:@"sends not traced: return type %s", type]);
+        }
     } else {
         typedef BOOL (*Fn)(id, SEL, NSError **);
         Fn orig = (Fn)method_getImplementation(m);

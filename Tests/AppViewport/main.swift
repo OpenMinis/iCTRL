@@ -323,6 +323,33 @@ expect(TouchSpace.rotate([1, 2, 3, 4, 5, 6], w: 2, h: 3, .ccw).px == [2, 4, 6, 1
 expect(TouchSpace.toNative(CGPoint(x: 328, y: 101), rotation: .cw, screen: duo) == CGPoint(x: 577, y: 328), "机票 in the native grid")
 let landed = TouchSpace.toUpright(CGPoint(x: 328, y: 101), rotation: .cw, screen: duo)
 expect(landed == CGPoint(x: 101, y: 350) && minisPane.contains(landed), "the unturned tap landed in Minis")
+// The record XCTest itself made on the open Duo (951x669, orientation 3) for
+// a tab centred at (118,42).
+let openDuo = CGSize(width: 951, height: 669)
+expect(TouchSpace.toNative(CGPoint(x: 118, y: 42), rotation: TouchInjection.turn(forInterfaceOrientation: 3), screen: openDuo)
+       == CGPoint(x: 627, y: 118), "matches XCTest's own point on the open Duo")
+expect(TouchInjection.turn(forInterfaceOrientation: 1) == .none && TouchInjection.turn(forInterfaceOrientation: 4) == .ccw,
+       "upright and the other landscape")
+// SpringBoard's cards on the open Duo, as read on the device.
+let cardTree = """
+Application, label: ' ', {{0, 0}, {466, 678}}
+  Window, id: 'SBSwitcherWindow:Unknown.main[2]', {{0, 0}, {669, 951}}
+    Other, label: 'Minis Bot', id: 'card:app.openminis.bot:sceneID:app.openminis.bot-DBC4', {{0, 0}, {669, 469}}
+    Other, label: 'X', id: 'card:com.atebits.Tweetie2:sceneID:com.atebits.Tweetie2-default', {{0, 482}, {669, 469}}
+"""
+let cards = AppViewportResolver.cards(inTree: cardTree, screen: openDuo, turn: .cw)
+expect(cards.map(\.bundle) == ["app.openminis.bot", "com.atebits.Tweetie2"], "both apps named")
+expect(cards.map(\.rect) == [CGRect(x: 0, y: 0, width: 469, height: 669), CGRect(x: 482, y: 0, width: 469, height: 669)],
+       "cards turned upright: \(cards)")
+expect(AppViewportResolver.cards(inTree: cardTree, screen: CGSize(width: 414, height: 896), turn: .none).isEmpty,
+       "a grid that isn't this screen's is not used")
+expect(AppViewportResolver.cards(inTree: cardTree.replacingOccurrences(of: "{{0, 482}, {669, 469}}", with: "{{94, 482}, {460, 330}}"),
+                                 screen: openDuo, turn: .cw).count == 1, "an app-switcher card is not a window in place")
+if let v = AppViewportResolver.placement(inCard: cards[1].rect, root: CGRect(x: 0, y: 0, width: 669, height: 951), screen: openDuo)?.viewport {
+    expect(v.toScreen(CGPoint(x: 321, y: 611)) == CGPoint(x: 803, y: 611), "交易 lands on its button, no drift")
+} else { expect(false, "a root bigger than its card is placed 1:1") }
+expect(AppViewportResolver.placement(inCard: cards[1].rect, root: CGRect(x: 0, y: 0, width: 375, height: 600), screen: openDuo) == nil,
+       "a smaller app is left to its content")
 // Detection by pixels, every way round.
 var pattern = [UInt8](repeating: 0, count: 40 * 60)
 for i in pattern.indices { pattern[i] = UInt8((i * 37 + (i / 40) * 11) % 251) }

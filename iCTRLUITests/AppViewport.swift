@@ -209,6 +209,49 @@ enum AppViewportResolver {
         return out
     }
 
+    /// The app windows SpringBoard says are up on a foldable, by bundle id,
+    /// in upright screen points: its switcher window holds one
+    /// `card:<bundle>:sceneID:…` per app. Their frames are in that window's
+    /// own grid, the panel's portrait one, so they are turned like touches.
+    /// Cards that don't stand the full screen height (the app switcher, an
+    /// animation) are not windows in place and are left out.
+    static func cards(inTree body: String, screen: CGSize, turn: TouchRotation) -> [(bundle: String, rect: CGRect)] {
+        func rect(_ line: Substring) -> CGRect? {
+            guard let r = line.range(of: "{{", options: .backwards) else { return nil }
+            let v = line[r.lowerBound...].split(whereSeparator: { !"-0123456789.".contains($0) }).compactMap { Double($0) }
+            return v.count >= 4 ? CGRect(x: v[0], y: v[1], width: v[2], height: v[3]) : nil
+        }
+        var grid = CGSize.zero
+        var out: [(bundle: String, rect: CGRect)] = []
+        for line in body.split(separator: "\n") {
+            if line.drop(while: { $0 == " " }).hasPrefix("Window,") { grid = rect(line)?.size ?? .zero; continue }
+            guard let c = line.range(of: "id: 'card:"), let f = rect(line) else { continue }
+            let bundle = String(line[c.upperBound...].prefix { $0 != ":" && $0 != "'" })
+            var r = f
+            if abs(grid.width - screen.width) > slack || abs(grid.height - screen.height) > slack {
+                guard abs(grid.width - screen.height) <= slack, abs(grid.height - screen.width) <= slack,
+                      turn == .cw || turn == .ccw else { continue }
+                let a = TouchSpace.toUpright(CGPoint(x: f.minX, y: f.minY), rotation: turn, screen: screen)
+                let b = TouchSpace.toUpright(CGPoint(x: f.maxX, y: f.maxY), rotation: turn, screen: screen)
+                r = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+            }
+            guard !bundle.isEmpty, abs(r.minY) <= slack, abs(r.height - screen.height) <= slack,
+                  r.minX >= -slack, r.maxX <= screen.width + slack, r.width >= screen.width * 0.2 else { continue }
+            out.append((bundle, r))
+        }
+        return out
+    }
+
+    /// Where an app of `root` size is drawn in its card. An app at least as
+    /// big as the card is drawn 1:1 from the card's corner (its root can keep
+    /// the whole panel's size while its window is the card's). nil when it is
+    /// smaller: letterboxed or scaled, which only its content can tell.
+    static func placement(inCard card: CGRect, root: CGRect, screen: CGSize) -> AppPlacement? {
+        if card.width >= screen.width - slack { return .fullScreen }
+        guard root.width >= card.width - slack, root.height >= card.height - slack else { return nil }
+        return .mapped(AppViewport(appSize: card.size, screenRect: card), source: "springboard_card")
+    }
+
     /// On screen, smaller than it, and big enough to hold an app.
     static func isWindowSized(_ r: CGRect, screen: CGSize) -> Bool {
         let s = CGRect(origin: .zero, size: screen).insetBy(dx: -slack, dy: -slack)

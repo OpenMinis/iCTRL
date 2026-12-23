@@ -1809,6 +1809,9 @@ static NSTimeInterval ICTRLViewportTTL(NSDictionary *e) {
 static NSDictionary *ICTRLPlacementFor(NSString *bid, CGRect root, NSString *label) {
     CGSize screen = ICTRLScreenSize;
     if (screen.width <= 0 || screen.height <= 0 || !bid.length || root.size.width <= 0) { return nil; }
+    // SpringBoard is the screen, whatever size its root claims (an open
+    // iPhone Duo's root keeps the cover's): it is never in a pane.
+    if ([bid isEqualToString:@"com.apple.springboard"]) { return nil; }
     BOOL atOrigin = fabs(root.origin.x) <= 2 && fabs(root.origin.y) <= 2;
     BOOL fills = fabs(root.size.width - screen.width) <= 2 && fabs(root.size.height - screen.height) <= 2;
     NSDictionary *cached = ICTRLCachedViewport(bid);

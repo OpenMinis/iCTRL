@@ -88,10 +88,10 @@ enum TouchSpace {
 /// The touch-space setting and what was detected, shared by every place that
 /// injects touches.
 final class TouchInjection {
-    /// auto: with several displays (iPhone Duo) touches go through XCTest's
-    ///   own taps (`xctest`) — on the Duo the system drops the runner's
-    ///   synthesized events, display ID or not, and XCTest's are delivered;
-    ///   otherwise synthesized records carry SpringBoard's orientation.
+    /// auto: with several displays (iPhone Duo) records are made as XCTest's
+    ///   own taps make them: they name the lit display and its orientation,
+    ///   and points are turned into that panel's portrait grid. All three are
+    ///   needed. Otherwise records carry SpringBoard's orientation.
     /// xctest: always XCTest's own taps: element taps for refs, coordinate
     ///   taps (press, drag) for points.
     /// display: synthesized records sent to the app window's display.
@@ -128,7 +128,28 @@ final class TouchInjection {
 
     /// Whether touches go through XCTest's own taps right now.
     static func useNative() -> Bool {
-        mode == .xctest || (mode == .auto && displayCount() > 1)
+        mode == .xctest
+    }
+
+    /// The lit display's ID on a device with several; nil on any other.
+    static var mainDisplay: () -> UInt64? = { nil }
+
+    /// The display records must name, or nil when they needn't.
+    static func panelDisplay() -> UInt64? {
+        guard mode == .auto, displayCount() > 1 else { return nil }
+        return mainDisplay()
+    }
+
+    /// The panel's portrait grid against the upright screen, by
+    /// UIInterfaceOrientation raw value. Measured on an iPhone Duo at 3:
+    /// XCTest sends a tap at (118,42) of 951x669 as (627,118).
+    static func turn(forInterfaceOrientation o: Int) -> TouchRotation {
+        switch o {
+        case 2: return .half
+        case 3: return .cw
+        case 4: return .ccw
+        default: return .none
+        }
     }
 
     static let ttl: TimeInterval = 10
@@ -153,7 +174,8 @@ final class TouchInjection {
         case .cw: return .cw
         case .ccw: return .ccw
         case .half: return .half
-        case .auto, .display, .xctest, .screen: return .none
+        case .auto: return panelDisplay() == nil ? .none : turn(forInterfaceOrientation: orientation)
+        case .display, .xctest, .screen: return .none
         }
     }
 
@@ -161,6 +183,9 @@ final class TouchInjection {
     static func recordOrientation() -> Int {
         guard mode == .auto || mode == .display else { return 0 }
         refresh()
+        // A stale orientation sends a touch to the wrong place on a turned
+        // panel, so there it is read for every gesture.
+        if panelDisplay() != nil, Thread.isMainThread, let o = orientationProvider?(), o > 0 { orientation = o }
         return orientation
     }
 
@@ -177,7 +202,9 @@ final class TouchInjection {
         var s: String
         switch mode {
         case .xctest: s = "xctest"
-        case .auto: s = useNative() ? "xctest" : (orientation > 0 ? "orientation-\(orientation)" : "screen")
+        case .auto:
+            s = orientation > 0 ? "orientation-\(orientation)" : "screen"
+            if let d = panelDisplay() { s = "display-\(d) " + s }
         case .display: s = orientation > 0 ? "orientation-\(orientation)" : "screen"
         case .screen: s = "screen"
         default: s = "turned-" + mode.rawValue

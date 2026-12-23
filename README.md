@@ -623,30 +623,24 @@ Notable behaviour:
 - **`config{stop_server:true}`** — shut the service down remotely; paired keys
   persist, so relaunching needs no re-pairing.
 - **Split view** (iPhone Duo, iPad; capability `split_screen`) — an app shown in
-  one pane can report its tree in its own coordinates: an iPhone-only app drawn
-  scaled in the right pane still says its root is `{{0, 0}, {375, 667}}`, and
-  the two axes need not shrink alike (iPhone Duo: 0.49 across, 0.90 down). The
-  runner cuts the screenshot into panes at the divider and letterbox bars,
-  trusts a pane only once the app's own labels are read (OCR) on screen where
-  that pane would put them, and fits the mapping from those labels (robustly,
-  per axis; header and bottom-bar labels as a last resort) to check or replace it —
-  rewrites every frame it reads into whole-screen points, and
-  checks each touch against the window: a ref or `bundle_id` tap that would land
-  outside it — in the other app — is refused, as is any ref tap while the
-  window can't be located. `device_info.app_frames` lists each app in front
-  with its window and mapping; `point_width`/`point_height` stay the whole
+  one pane can report its tree in its own coordinates, not the screen's. On a
+  foldable the runner reads each app's window from SpringBoard, which lists one
+  card per app on screen. Where there is no such list, or the app is drawn
+  smaller than its window, it finds the pane in the screenshot and fits the
+  mapping from the app's own labels (OCR). Every frame it returns is then in
+  whole-screen points, and each touch is checked against the window: a ref or
+  `bundle_id` tap that would land in the other app is refused, as is any ref tap
+  while the window can't be located. `device_info.app_frames` lists each app in
+  front with its window and mapping; `point_width`/`point_height` stay the whole
   screen. `swipe`, `page` and `scroll` still aim at the screen centre, so in
   split view swipe by coordinates inside the target pane.
-- **Turned panels** — an iPhone Duo's inner display is landscape underneath:
-  screen captures come back in that native grid with a flag to turn them
-  upright, and the runner reads them upright. Touches are sent as XCTest's own
-  taps send them: each event record carries SpringBoard's interface
-  orientation, so the system turns the upright points into the panel's grid.
+- **Several displays** (iPhone Duo) — touches name the lit display and carry
+  its orientation, with the points turned into that panel's own grid; a touch
+  without all three is dropped or lands elsewhere. Screen size and screenshots
+  follow the lit panel too. Single-display devices are not affected.
   `device_info.touch_space` shows the mode, orientation and screen geometry,
   and tap replies carry `touch` (aimed and injected points).
-  `config{touch_space:"screen"}` sends plain portrait records (the old way);
-  `cw`/`ccw`/`half` turn points by hand and `touch_scale_x`/`touch_scale_y`
-  scale them, for testing on a device without a rebuild.
+  `config{touch_space}` other than `auto` is for diagnosis on a device.
 
 `GET /`, `GET /remote` (browser control page), `GET /stream` (live H.264),
 `GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.

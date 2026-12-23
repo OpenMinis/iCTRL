@@ -7,6 +7,10 @@ extension XCSynthesizedEventRecord {
     /// carry or the touch space is forced (see TouchInjection).
     static func touches(_ name: String) -> XCSynthesizedEventRecord {
         let o = TouchInjection.recordOrientation()
+        if o > 0, let d = TouchInjection.panelDisplay(),
+           XCSynthesizedEventRecord.instancesRespond(to: NSSelectorFromString("initWithName:displayID:interfaceOrientation:")) {
+            return XCSynthesizedEventRecord(name: name, displayID: d, interfaceOrientation: o)
+        }
         if o > 0, XCSynthesizedEventRecord.instancesRespond(to: NSSelectorFromString("initWithName:interfaceOrientation:")) {
             return XCSynthesizedEventRecord(name: name, interfaceOrientation: o)
         }
@@ -191,6 +195,19 @@ class FastActionHandler {
         iCTRLUITests.logBuffer.append(TouchInjection.describe(CGPoint(x: x, y: y), "long press"))
         let point = TouchInjection.point(CGPoint(x: x, y: y))
         let eventPath = XCPointerEventPath(forTouchAt: point, offset: 0.0)
+        // On a panel only a record that names it arrives, so this is the way to
+        // hold there, made as XCTest's own press is: down, then up. An added
+        // pressDown or samples keep UIKit from seeing a long press.
+        if TouchInjection.panelDisplay() != nil {
+            eventPath.liftUp(atOffset: duration)
+            eventRecord.add(eventPath)
+            do {
+                try eventRecord.synthesize()
+                return (["message": .string("Long-pressed at (\(x), \(y)) for \(duration)s")], nil)
+            } catch {
+                return (nil, .serverError("Long press failed: \(error.localizedDescription)"))
+            }
+        }
         eventPath.pressDown(atOffset: 0.0)
         // Hold with periodic samples at the SAME point. A path that only presses
         // and lifts carries no events in between, and UIKit's long-press

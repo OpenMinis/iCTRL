@@ -166,6 +166,7 @@ class ActionHandler {
         TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }
         TouchInjection.orientationProvider = { [weak self] in self?.springboardInterfaceOrientation() ?? 0 }
         TouchInjection.displayCount = { [weak self] in self?.displays().count ?? 1 }
+        TouchInjection.mainDisplay = { [weak self] in self?.mainDisplayID() }
         EventTracer.install()
     }
 
@@ -214,6 +215,16 @@ class ActionHandler {
         // Apps the user or a link opened never pass through launch_app; the
         // usual system ones are worth a probe each before giving up.
         for b in Self.commonSystemApps where !candidates.contains(b) { candidates.append(b) }
+        // With a split screen two apps are in the foreground, so being there
+        // doesn't make one the owner of this pid: ask for the pid itself.
+        if displays().count > 1 {
+            let up = windowCards().map(\.bundle)
+            for b in up + candidates.prefix(30).filter({ !up.contains($0) }) where b != springboard {
+                if ForegroundApp.processID(forBundleID: b) == pid { frontByPID[pid] = b; return b }
+            }
+            // Not learned: the pid is still unnamed.
+            return recentApps.first(where: up.contains) ?? up.first
+        }
         for b in candidates.prefix(30) where b != springboard {
             if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground {
                 frontByPID[pid] = b
@@ -259,6 +270,7 @@ class ActionHandler {
     /// candidates when naming the front app by pid.
     private var recentApps: [String] = []
     private func noteOpened(_ bundleId: String) {
+        cardCache = nil
         recentApps.removeAll { $0 == bundleId }
         recentApps.insert(bundleId, at: 0)
         if recentApps.count > 8 { recentApps.removeLast() }
@@ -315,9 +327,51 @@ class ActionHandler {
 
     /// Logical point size of the screen — the coordinate space ALL tap/swipe/drag use.
     /// Fetched once, then cached, to avoid repeated quiescence waits.
+    /// The lit panel's upright size on a device with several displays.
+    /// SpringBoard's frame there can be the other panel's (iPhone Duo open:
+    /// 466x678, the cover, while 951x669 is lit), which squashes screenshots
+    /// and halves every x. nil on other devices, or when it can't be read.
+    private func litPanelFrame() -> CGRect? {
+        guard Thread.isMainThread, displays().count > 1 else { return nil }
+        panelKey = currentPanelKey()
+        panelCheckedAt = nowMonotonic
+        var image: UIImage?
+        _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+        guard let s = image?.size, s.width > 0, s.height > 0 else { return nil }
+        let r = CGRect(x: 0, y: 0, width: s.width.rounded(), height: s.height.rounded())
+        iCTRLUITests.logBuffer.append("🖥 lit panel \(AppViewportResolver.describe(r)) [\(panelKey ?? "?")]")
+        return r
+    }
+
+    private var panelKey: String?
+    private var panelCheckedAt: TimeInterval = -1
+
+    private func currentPanelKey() -> String {
+        displayCache = nil
+        return "display \(mainDisplayID().map(String.init) ?? "?") orientation \(springboardInterfaceOrientation())"
+    }
+
+    /// Whether the phone was folded, opened or turned since the size was read
+    /// (looked at every 2s at most; only with several displays).
+    private func panelChanged() -> Bool {
+        guard Thread.isMainThread, let key = panelKey, nowMonotonic - panelCheckedAt > 2 else { return false }
+        panelCheckedAt = nowMonotonic
+        guard currentPanelKey() != key else { return false }
+        confirmedPlacement = [:]
+        return true
+    }
+
+    private func mainDisplayID() -> UInt64? {
+        let d = displays().first { ($0["main"] as? NSNumber)?.boolValue == true }
+        return (d?["display_id"] as? NSNumber)?.uint64Value
+    }
+
     private var pointSize: CGRect {
-        if let cached = cachedPointSize { return cached }
-        let frame = app.frame
+        if let cached = cachedPointSize, !panelChanged() { return cached }
+        let lit = litPanelFrame()
+        // Never cache SpringBoard's frame where it may be the other panel's.
+        if lit == nil, displays().count > 1 { return cachedPointSize ?? app.frame }
+        let frame = lit ?? app.frame
         // Refuse to cache a compatibility-mode reading. The runner has no launch
         // storyboard, so a size sourced from UIScreen (or an app.frame read
         // before SpringBoard is attached) comes back 320x480 on every device.
@@ -381,6 +435,7 @@ class ActionHandler {
     /// one named by the system is only one of them.
     private func isInFront(_ bid: String) -> Bool {
         if resolveForegroundBundleId() == bid { return true }
+        if displays().count > 1, windowCards().contains(where: { $0.bundle == bid }) { return true }
         guard ForegroundApp.splitViewActive() else { return false }
         return AppState(rawValue: ForegroundApp.appState(forBundleID: bid)) == .foreground
     }
@@ -450,14 +505,23 @@ class ActionHandler {
         let head = "🪟 \(bundleId) root \(AppViewportResolver.describe(root))"
         func log(_ s: String) { iCTRLUITests.logBuffer.append(s) }
 
+        // SpringBoard names each window's app on a foldable: nothing to infer.
         var springboard: [PaneCandidate] = []
+        if let card = windowCards().first(where: { $0.bundle == bundleId }) {
+            if let p = AppViewportResolver.placement(inCard: card.rect, root: root, screen: screen) {
+                log(String(format: "%@ → %@ in card %@ (%.0fms)", head, p.state, AppViewportResolver.describe(card.rect),
+                           (nowMonotonic - t0) * 1000))
+                return p
+            }
+            springboard.append(PaneCandidate(rect: CGRect(origin: card.rect.origin, size: root.size), label: ""))
+        }
         var sbWindows = 0
         if let sb = ForegroundApp.boundedSnapshot(forBundleID: "com.apple.springboard", maxDepth: 12, maxChildren: 40) {
             var n = 0
             var t: ObjCBool = false
             if let body = ForegroundApp.renderBoundedSnapshot(sb, maxDepth: 12, maxElements: 800,
                                                               nodesWritten: &n, truncated: &t) {
-                springboard = AppViewportResolver.candidates(inTree: body, screen: screen)
+                springboard += AppViewportResolver.candidates(inTree: body, screen: screen)
                 sbWindows = body.split(separator: "\n").filter { $0.drop { $0 == " " }.hasPrefix("Window,") }.count
             }
         }
@@ -644,6 +708,7 @@ class ActionHandler {
     private func appFrames() -> (split: Bool, frames: [JSONValue]) {
         var bids: [String] = []
         if let front = resolveForegroundBundleId(), front != "com.apple.springboard" { bids.append(front) }
+        for c in windowCards() where !bids.contains(c.bundle) { bids.append(c.bundle) }
         for b in recentApps.prefix(8) where !bids.contains(b) && b != "com.apple.springboard" {
             if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground { bids.append(b) }
         }
@@ -707,6 +772,32 @@ class ActionHandler {
         return list
     }
 
+    private var cardCache: (list: [(bundle: String, rect: CGRect)], at: TimeInterval)?
+
+    /// The app windows on screen as SpringBoard lists them (foldables only;
+    /// empty elsewhere and when it lists none). Reading its tree takes about a
+    /// second, so the answer is kept briefly and dropped by what moves windows:
+    /// opening apps, going home, drags.
+    private func windowCards() -> [(bundle: String, rect: CGRect)] {
+        if let c = cardCache, nowMonotonic - c.at < 5 { return c.list }
+        guard displays().count > 1, let screen = cachedPointSize?.size else { return [] }
+        let t0 = nowMonotonic
+        var list: [(bundle: String, rect: CGRect)] = []
+        if let sb = ForegroundApp.boundedSnapshot(forBundleID: "com.apple.springboard", maxDepth: 9, maxChildren: 40) {
+            var n = 0
+            var t: ObjCBool = false
+            if let body = ForegroundApp.renderBoundedSnapshot(sb, maxDepth: 9, maxElements: 800, nodesWritten: &n, truncated: &t) {
+                let turn = TouchInjection.turn(forInterfaceOrientation: springboardInterfaceOrientation())
+                list = AppViewportResolver.cards(inTree: body, screen: screen, turn: turn)
+            }
+        }
+        cardCache = (list, nowMonotonic)
+        iCTRLUITests.logBuffer.append(String(format: "🪟 cards: %@ (%.0fms)", list.isEmpty ? "none"
+            : list.map { "\($0.bundle) \(AppViewportResolver.describe($0.rect))" }.joined(separator: ", "),
+            (nowMonotonic - t0) * 1000))
+        return list
+    }
+
     /// The app drawn at screen point `p` in split view, from known placements.
     private func appDrawn(at p: CGPoint) -> String? {
         for (bid, d) in ForegroundApp.allViewports() {
@@ -732,7 +823,9 @@ class ActionHandler {
             return nil
         }
         if let n = t["notes"] as? String, !n.isEmpty { line += " [\(n)]" }
-        guard let did = (t["display_id"] as? NSNumber)?.uint64Value else {
+        // Not the window's own display_id: an iPhone Duo's apps keep naming the
+        // cover (1) while they are drawn on the open panel (2).
+        guard let did = mainDisplayID() ?? (t["display_id"] as? NSNumber)?.uint64Value else {
             iCTRLUITests.logBuffer.append(line + " → no window names a display; sent the usual way")
             return nil
         }
@@ -912,7 +1005,11 @@ class ActionHandler {
         let pageCheck = blind ? samePageCheck(before: baseline, typing: method == "type" || method == "clear_text") : nil
 
         // Split view: which side reacts to a touch, read from both trees.
-        let probeBefore = Self.pointTapMethods.contains(method) && ForegroundApp.splitViewActive() ? splitProbe() : nil
+        // Two tree reads per app, seconds in all: only for the touch-space experiments.
+        let probeBefore = TouchInjection.mode != .auto && Self.pointTapMethods.contains(method)
+            && ForegroundApp.splitViewActive() ? splitProbe() : nil
+        // These move windows (the divider, the app switcher).
+        if ["drag", "home", "swipe"].contains(method) { cardCache = nil }
 
         readLaps = []
         var result = dispatchInner(method: method, cmd: cmd)
@@ -2357,6 +2454,11 @@ class ActionHandler {
             if let err = err { return (nil, err) }
             let label = el!.label
             let refBid = refStore[refId]?.bundleId
+            if TouchInjection.panelDisplay() != nil {
+                let f = screenFrame(of: el!, bundleId: refBid)
+                if let err = splitRefusal(refBid, at: CGPoint(x: f.midX, y: f.midY), method: "long_press") { return (nil, err) }
+                return fastHandler.fastLongPress(x: f.midX, y: f.midY, duration: duration)
+            }
             if !nativeActionsSafe(for: refBid) {
                 // Split view: XCTest would aim by the app's own frame. Press at
                 // the converted centre through the screen-wide coordinate instead.
@@ -2382,6 +2484,9 @@ class ActionHandler {
         // the chat as an ordinary tap, and on a message bubble no action menu
         // appeared, while the native press at the same point produced the full
         // copy/forward/delete menu. Opt in with fast:true if an app disagrees.
+        if TouchInjection.panelDisplay() != nil {
+            return fastHandler.fastLongPress(x: x, y: y, duration: duration)
+        }
         if cmd.fast == true {
             let r = fastHandler.fastLongPress(x: x, y: y, duration: duration)
             if r.1 == nil {
@@ -3754,6 +3859,12 @@ class ActionHandler {
         while front != bundleId, nowMonotonic < deadline {
             usleep(150_000)
             front = resolveForegroundBundleId()
+        }
+        // In split view the opened app takes one side, and the system may go on
+        // naming the other as the one in front.
+        if front != bundleId, displays().count > 1 {
+            cardCache = nil
+            if windowCards().contains(where: { $0.bundle == bundleId }) { front = bundleId }
         }
         var out: [String: JSONValue] = ["message": .string("Activated \(bundleId).")]
         if let front = front { out["foreground_app"] = .string(front) }
